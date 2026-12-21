@@ -174,10 +174,16 @@ PinyinPrediction::predictWithScore(const State &state,
 
     auto applyPersonalRerank = [&](ScoredCandidates &items,
                                    float scoreAdjust) {
-        if (!d->personal_ || !d->personal_->candidateLearningEnabled() ||
-            items.empty()) {
+        if (!d->personal_ || !d->personal_->candidateLearningEnabled()) {
             return;
         }
+        // Living can supply the first suggestion even when KenLM has no
+        // continuation for this segmentation (including explicit rewrites).
+        const bool useLiving = d->personal_->habits().options().enabled &&
+                               d->personal_->habits().options().livingModel &&
+                               d->personal_->activeInputRole() != InputRole::SearchQuery &&
+                               d->personal_->living().isReady() && !sentence.empty();
+        if (items.empty() && !useLiving) return;
         const auto &twin = d->personal_->userTwin();
         const uint64_t cachedNow = d->personal_->twinContext().now;
         bool changed = false;
@@ -267,10 +273,7 @@ PinyinPrediction::predictWithScore(const State &state,
             std::ranges::sort(items, cmp);
         }
         // Living v2 On-Device Neural + Personal Prediction Fusion
-        if (d->personal_->habits().options().enabled &&
-            d->personal_->habits().options().livingModel &&
-            d->personal_->activeInputRole() != InputRole::SearchQuery &&
-            d->personal_->living().isReady() && !sentence.empty()) {
+        if (useLiving) {
             std::vector<std::string_view> nativeViews;
             nativeViews.reserve(std::min<size_t>(items.size(), 48));
             for (size_t i = 0; i < std::min<size_t>(items.size(), 48); ++i) {

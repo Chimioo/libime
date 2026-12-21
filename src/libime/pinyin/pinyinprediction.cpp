@@ -40,6 +40,30 @@ PinyinPrediction::PinyinPrediction()
 
 PinyinPrediction::~PinyinPrediction() {}
 
+bool PinyinPrediction::blendContinuation(ScoredCandidates &candidates, std::string tail,
+                                         size_t limit) {
+    const size_t pos = std::min<size_t>(3, candidates.size());
+    if (tail.empty() || (limit && pos >= limit)) return false;
+    // The current next-word model must agree with the start of a long
+    // suggestion. Never promote a dictionary suffix as a standalone reply.
+    if (!candidates.empty() && (std::get<2>(candidates.front()) != PinyinPredictionSource::Model ||
+                                !tail.starts_with(std::get<0>(candidates.front())))) return false;
+    auto existing = std::find_if(candidates.begin(), candidates.end(),
+                                 [&](const auto &c) { return std::get<0>(c) == tail; });
+    if (existing != candidates.end()) {
+        // A dictionary suffix has different selection semantics.
+        if (existing <= candidates.begin() + pos ||
+            std::get<2>(*existing) != PinyinPredictionSource::Model) return false;
+        candidates.erase(existing);
+    }
+    const float score = pos < candidates.size() ? std::get<1>(candidates[pos])
+                        : pos ? std::get<1>(candidates.back()) - 0.1F : -2.0F;
+    candidates.emplace(candidates.begin() + pos, std::move(tail), score,
+                       PinyinPredictionSource::Model);
+    if (limit && candidates.size() > limit) candidates.resize(limit);
+    return true;
+}
+
 void PinyinPrediction::blendHabitsScored(ScoredCandidates &candidates,
                                          PinyinHabitMemory::Exposure &exposure,
                                          size_t limit) {

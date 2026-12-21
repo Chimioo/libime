@@ -102,6 +102,12 @@ public:
                    std::string_view rawPinyin,
                    size_t maxResults = 3) const;
 
+    /// One locally repeated multi-word tail for a verified manual prefix.
+    std::string predictContinuation(const Context &ctx,
+                                    std::span<const std::string> prior) const;
+    /// Mark an explicit send or punctuation boundary, then break the sequence.
+    void finishClause(const Context &ctx);
+
     /// Whole-word hypotheses for the decoder, with exact syllable initials.
     std::vector<Prediction> recallInitials(const Context &ctx,
                                            std::span<const std::string> prior,

@@ -52,6 +52,9 @@ public:
     using Candidates = std::vector<std::pair<std::string, PinyinPredictionSource>>;
     using ScoredCandidates =
         std::vector<std::tuple<std::string, float, PinyinPredictionSource>>;
+    /// Offer one optional multi-word candidate without displacing the top three.
+    static bool blendContinuation(ScoredCandidates &candidates, std::string tail,
+                                  size_t limit);
     static void blendHabitsScored(ScoredCandidates &candidates,
                                   PinyinHabitMemory::Exposure &exposure,
                                   size_t limit);

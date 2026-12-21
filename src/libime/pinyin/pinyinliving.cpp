@@ -29,7 +29,7 @@ namespace {
 constexpr int32_t kModelMagic = 0x4D494F32; // "MIO2"
 constexpr uint32_t kUserMagic = 0x4D4C5632; // "MLV2"
 constexpr uint32_t kUserVersionV1 = 1;
-constexpr uint32_t kUserVersion = 2;
+constexpr uint32_t kUserVersion = 3;
 constexpr int kMaxSeqLen = 48;
 constexpr int kShortlistSize = 4096;
 constexpr int kRank = 16;
@@ -398,6 +398,8 @@ struct ModelData {
     std::unordered_map<std::string, std::vector<int>, TransparentStrHash,
                        TransparentStrEq>
         jianpinIndex;
+    std::unordered_map<std::string, std::vector<int>, TransparentStrHash,
+                       TransparentStrEq> exactInitials;
 
     QMat effEmb;
     QMat charEmb;
@@ -500,6 +502,10 @@ struct ModelData {
                             jianpinIndex[jp].push_back(i);
                         }
                     }
+                }
+                if (inits.size() >= 2 && inits.size() <= 5 &&
+                    wordCharLens[i] == inits.size() && isAllHan(words[i])) {
+                    exactInitials[inits].push_back(i);
                 }
                 wordInitials[i] = std::move(inits);
             }
@@ -1766,7 +1772,162 @@ struct L3aState {
     }
 };
 
+// Word IDs only. Separate sentence openers from in-clause habits. The model
+// fingerprint invalidates these aggregates on a vocabulary change.
+struct ExpressionStyle {
+    static constexpr int maxWords = 4096;
+    static constexpr size_t maxEdits = 64;
+    struct Counts {
+        int start = 0;
+        int inside = 0;
+        int total() const { return start + inside; }
+    };
+    struct Edit {
+        int from, to, votes;
+    };
+    std::unordered_map<int, Counts> counts;
+    std::vector<Edit> edits;
+    int observations = 0;
+
+    // One transaction per manual commit, including an editor notification
+    // which can arrive after the commit. No undo state is serialized.
+    std::vector<std::pair<int, Counts>> undo;
+    std::vector<Edit> oldEdits;
+    int oldTotal = 0;
+    int manualId = 0;
+    bool edited = false;
+
+    void begin(int id = 0) {
+        undo.clear();
+        oldEdits.clear();
+        oldTotal = observations;
+        manualId = id;
+        edited = false;
+    }
+
+    void decay(bool recordUndo) {
+        observations = 0;
+        for (auto &[id, c] : counts) {
+            if (recordUndo) undo.emplace_back(id, c);
+            c.start /= 2;
+            c.inside /= 2;
+            observations += c.total();
+        }
+        std::erase_if(counts, [](const auto &p) { return !p.second.total(); });
+    }
+
+    void add(int id, Counts delta) {
+        if (observations >= maxWords) decay(true);
+        auto &c = counts[id];
+        undo.emplace_back(id, c);
+        c.start += delta.start;
+        c.inside += delta.inside;
+        observations += delta.total();
+    }
+
+    void rollback() {
+        for (auto i = undo.rbegin(); i != undo.rend(); ++i) {
+            if (i->second.total()) counts[i->first] = i->second;
+            else counts.erase(i->first);
+        }
+        observations = oldTotal;
+        if (edited) edits.swap(oldEdits);
+        begin();
+    }
+
+    // Shrink toward the vocabulary's frequency rank. A single occurrence
+    // belongs to short-term topic memory, never to style.
+    float lift(int id, bool opener) const {
+        const auto it = counts.find(id);
+        if (it == counts.end() || it->second.total() < 2) return 0;
+        const auto &c = it->second;
+        const float n = opener ? c.start + 0.25F * c.inside
+                               : c.inside + 0.25F * c.start;
+        const float expected = observations / (8.0F * (id + 5.0F));
+        return std::clamp(std::log((1.5F + n) / (1.5F + expected)), 0.0F, 1.5F);
+    }
+
+    void vote(int from, int to, int n) {
+        for (auto it = edits.begin(); it != edits.end(); ++it) {
+            if (it->from == from && it->to == to) {
+                it->votes = std::min(8, it->votes + n);
+                return;
+            }
+            if (it->from == to && it->to == from) {
+                if (it->votes == n) edits.erase(it);
+                else if (it->votes > n) it->votes -= n;
+                else *it = {from, to, n - it->votes};
+                return;
+            }
+        }
+        if (edits.size() == maxEdits) {
+            edits.erase(std::min_element(edits.begin(), edits.end(),
+                [](const auto &a, const auto &b) { return a.votes < b.votes; }));
+        }
+        edits.push_back({from, to, n});
+    }
+
+    void merge(const ExpressionStyle &src) {
+        // Age both profiles equally when their combined evidence exceeds
+        // the budget. Replaying counts by hash iteration order would bias it.
+        for (const auto &[id, c] : src.counts) {
+            auto &dst = counts[id];
+            dst.start += c.start;
+            dst.inside += c.inside;
+        }
+        observations += src.observations;
+        if (observations > maxWords) decay(false);
+        for (const auto &e : src.edits) vote(e.from, e.to, e.votes);
+        begin();
+    }
+
+    void forget(int id) {
+        begin();
+        if (auto it = counts.find(id); it != counts.end()) {
+            observations -= it->second.total();
+            counts.erase(it);
+        }
+        std::erase_if(edits, [id](const Edit &e) { return e.from == id || e.to == id; });
+    }
+
+    void adapt(const ModelData &m, std::vector<PinyinLivingModel::Prediction> &ranked,
+               bool zeroKey) const {
+        for (auto &p : ranked) {
+            float gain = lift(m.lookupWord(p.word), false);
+            if (gain > 0) {
+                p.prob = std::min(1.0F, p.prob * std::exp(0.22F * gain));
+                p.isPersonal = true;
+            }
+        }
+        // Only suggest an alternative when its source is already likely.
+        // Never overwrite text, cascade edits, or bypass a typed spelling.
+        if (!zeroKey || edits.empty() || ranked.empty()) return;
+        const auto best = std::max_element(ranked.begin(), ranked.end(),
+            [](const auto &a, const auto &b) { return a.prob < b.prob; });
+        const int source = m.lookupWord(best->word);
+        int target = 0, votes = 1;
+        for (const auto &e : edits) {
+            if (e.from == source && e.votes > votes) {
+                target = e.to;
+                votes = e.votes;
+            }
+        }
+        if (!target || target >= m.unkId) return;
+        auto alt = std::find_if(ranked.begin(), ranked.end(),
+            [&](const auto &p) { return p.word == m.words[target]; });
+        const float score = std::min(1.0F, best->prob * 1.05F);
+        best->prob *= 0.85F;
+        if (alt != ranked.end()) {
+            alt->prob = score;
+            alt->isPersonal = true;
+        } else {
+            ranked.push_back({m.words[target], m.pinyins[target], score, true, false});
+        }
+    }
+};
+
 struct ScopeState {
+    ExpressionStyle style;
     uint64_t lastTouch = 0;
     L1State l1;
     L2State l2;
@@ -1832,7 +1993,7 @@ struct PinyinLivingModel::Impl {
 
     // One active editor only. No persistence, shared fallback or generated picks.
     struct Mention {
-        std::string word, spelling;
+        std::string word, spelling, formatted;
         int64_t commit;
         uint64_t clause, time;
     };
@@ -1873,6 +2034,7 @@ struct PinyinLivingModel::Impl {
                 // and safely re-initialize vector spaces to prevent OOB access.
                 st.l2.init(m.dEmb);
                 st.l3a.init(m.dModel, m.dEmb);
+                st.style = {};
             } else {
                 // Reconstruct any missing L2 initials (e.g. migrated from v1)
                 if (st.l2.initials.size() != st.l2.text.size()) {
@@ -1895,6 +2057,7 @@ struct PinyinLivingModel::Impl {
                     const int wid = m.lookupWord(bw);
                     if (wid > 0 && wid < m.unkId) {
                         st.l3a.forgetWordId(wid);
+                        st.style.forget(wid);
                     }
                 }
             }
@@ -2017,6 +2180,26 @@ struct PinyinLivingModel::Impl {
         }
     }
 
+    std::vector<std::string> composeTokens(
+        const ModelData &m, const Context &ctx,
+        std::span<const std::string> sentenceWords, size_t committedCount) const {
+        std::vector<std::string> tokens;
+        // Only restore the longer typed clause for a verified KenLM suffix.
+        if (committedCount && committedCount <= sentenceWords.size() &&
+            committed.size() > committedCount && sameSession(normalizeScope(ctx), ctx.now) &&
+            std::equal(sentenceWords.begin(), sentenceWords.begin() + committedCount,
+                       committed.end() - committedCount)) {
+            tokens = committed;
+            sentenceWords = sentenceWords.subspan(committedCount);
+        }
+        for (const auto &word : sentenceWords) {
+            for (auto &seg : m.segmentForLiving(word)) {
+                tokens.push_back(std::move(seg));
+            }
+        }
+        return tokens;
+    }
+
     uint64_t observeSegmentsInternal(
         const Context &ctx, std::span<const std::string> priorWords,
         std::span<const std::pair<std::string, std::string>> segsWithPy,
@@ -2063,6 +2246,8 @@ struct PinyinLivingModel::Impl {
         auto &st = getOrCreateScope(*m, scopeKey, ctx.now);
         const int64_t cid = nextCommitId++;
         lastCommitId = cid;
+        st.style.begin(!isPredictionPick && segsWithPy.size() == 1
+                           ? m->lookupWord(segsWithPy.front().first) : 0);
         L1State::UndoItem l1Undo;
         l1Undo.commitId = cid;
 
@@ -2095,10 +2280,14 @@ struct PinyinLivingModel::Impl {
 
             if (!isPredictionPick && w.size() <= 32 && isAllHan(w) &&
                 utf8CharCount(w) >= 2 && !segStripPy.empty() && segStripPy.size() <= 48) {
+                if (isInVocab) {
+                    st.style.add(wid, kv.words.empty() ? ExpressionStyle::Counts{1, 0}
+                                                      : ExpressionStyle::Counts{0, 1});
+                }
                 if (mentions.size() >= kTopicMaxMentions) {
                     mentions.pop_front();
                 }
-                mentions.push_back({w, segStripPy, cid, clause, ctx.now});
+                mentions.push_back({w, segStripPy, segPy, cid, clause, ctx.now});
             }
 
             // Learn transition FROM current context -> w (only if >= 1 prior word)
@@ -2206,6 +2395,40 @@ void PinyinLivingModel::endSession() {
     d_->mentions.clear();
     d_->clause = 0;
     d_->lastCommitId = 0;
+}
+
+bool PinyinLivingModel::observeRewrite(const Context &ctx, uint64_t commitId,
+                                       std::string_view before, std::string_view after) {
+    if (!commitId || ctx.role == 1 || commitId != static_cast<uint64_t>(d_->lastCommitId) ||
+        !d_->sameSession(Impl::normalizeScope(ctx), ctx.now) ||
+        before == after || before.size() > 24 || after.size() > 24 ||
+        !isAllHan(before) || !isAllHan(after) || utf8CharCount(before) < 2 ||
+        utf8CharCount(after) < 2 || d_->blockedWords.contains(before) ||
+        d_->blockedWords.contains(after)) return false;
+    auto m = d_->getModel();
+    auto it = d_->scopes.find(d_->lastScope);
+    if (!m || it == d_->scopes.end()) return false;
+    auto &style = it->second.style;
+    const int from = m->lookupWord(before), to = m->lookupWord(after);
+    if (from <= 0 || from >= m->unkId || to <= 0 || to >= m->unkId ||
+        style.manualId != to || style.edited) return false;
+    style.oldEdits = style.edits;
+    style.edited = true;
+    style.vote(from, to, 1);
+    return true;
+}
+
+void PinyinLivingModel::scoreStyleBatch(const Context &ctx, bool opener,
+                                         std::span<const std::string_view> words,
+                                         std::span<float> lifts) const {
+    std::fill(lifts.begin(), lifts.end(), 0.0F);
+    if (ctx.role == 1) return;
+    auto m = d_->getModel();
+    const auto *st = d_->findScope(Impl::normalizeScope(ctx));
+    if (!m || !st) return;
+    for (size_t i = 0; i < std::min(words.size(), lifts.size()); ++i) {
+        lifts[i] = st->style.lift(m->lookupWord(words[i]), opener);
+    }
 }
 
 void PinyinLivingModel::scoreTopicsBatch(
@@ -2556,6 +2779,7 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
         }
     }
 
+    if (st) st->style.adapt(*m, ranked, true);
     std::sort(ranked.begin(), ranked.end(),
               [](const Prediction &a, const Prediction &b) {
                   return a.prob > b.prob;
@@ -2793,6 +3017,7 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::completePrefix(
         }
         ranked.push_back({txt, std::move(py), pr, true, true});
     }
+    if (st) st->style.adapt(*m, ranked, false);
     std::sort(ranked.begin(), ranked.end(),
               [](const Prediction &a, const Prediction &b) {
                   return a.prob > b.prob;
@@ -2801,6 +3026,70 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::completePrefix(
         ranked.resize(maxResults);
     }
     return ranked;
+}
+
+std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::recallInitials(
+    const Context &ctx, std::span<const std::string> prior,
+    std::string_view raw) const {
+    auto m = d_->getModel();
+    if (!m || ctx.role == 1 || raw.size() < 2 || raw.size() > 5 ||
+        !isLowerAsciiLetters(raw)) return {};
+    const auto key = Impl::normalizeScope(ctx);
+    const auto *st = d_->findScope(key);
+    auto tokens = d_->composeTokens(*m, ctx, prior, prior.size());
+    auto &sc = d_->scratch;
+    float scale = 0;
+    if (!tokens.empty()) {
+        d_->ensureKV(*m);
+        syncKVCache(*m, d_->kv, sc, tokens);
+        const ScopeState *fallback = nullptr;
+        float weight = 0;
+        d_->adaptQueryWithFallback(*m, key, st, d_->kv.lastH.data(),
+                                   d_->kv.lastQ.data(), sc.qAdapt.data(),
+                                   fallback, weight);
+        scale = quantizeVec(sc.qAdapt.data(), m->dEmb, sc.qq.data());
+    }
+
+    // Score only complete initials, never prefix completions or a fuzzy match.
+    std::vector<std::pair<float, int>> scores;
+    if (auto it = m->exactInitials.find(raw); it != m->exactInitials.end()) {
+        scores.reserve(it->second.size());
+        for (int id : it->second) {
+            const auto &word = m->words[id];
+            if (d_->blockedWords.contains(word)) continue;
+            float z = tokens.empty() ? -std::log1p(static_cast<float>(id))
+                                     : m->effEmb.dotRowI8(id, sc.qq.data(), scale) +
+                                           m->outBias[id];
+            if (st) z += st->l3a.wordBias(id) + st->style.lift(id, tokens.empty());
+            scores.emplace_back(z, id);
+        }
+    }
+    std::vector<Prediction> out;
+    if (!scores.empty()) {
+        const size_t n = std::min<size_t>(8, scores.size());
+        std::partial_sort(scores.begin(), scores.begin() + n, scores.end(),
+                          std::greater<>());
+        float sum = 0;
+        for (const auto &[z, id] : scores) sum += std::exp(z - scores.front().first);
+        for (size_t k = 0; k < n; ++k) {
+            const auto [z, id] = scores[k];
+            out.push_back({m->words[id], m->pinyins[id],
+                           std::exp(z - scores.front().first) / sum, false, false});
+        }
+    }
+    // Also admit recently typed OOV names with a known syllable sequence.
+    if (d_->sameSession(key, ctx.now)) {
+        for (auto it = d_->mentions.rbegin(); it != d_->mentions.rend() && out.size() < 10; ++it) {
+            if (ctx.now - it->time > kTopicLifetimeSec) break;
+            if (extractPinyinInitials(it->formatted) == raw &&
+                std::none_of(out.begin(), out.end(), [&](const auto &p) {
+                    return p.word == it->word;
+                })) {
+                out.push_back({it->word, it->formatted, 0.025F, true, true});
+            }
+        }
+    }
+    return out;
 }
 
 void PinyinLivingModel::scoreCandidatesBatch(
@@ -2817,29 +3106,8 @@ void PinyinLivingModel::scoreCandidatesBatch(
     }
     d_->ensureKV(*m);
     const auto scopeKey = Impl::normalizeScope(ctx);
-    std::vector<std::string> tokens;
-    tokens.reserve(sentenceWords.size() + 4);
-    for (const auto &sw : sentenceWords) {
-        auto segs = m->segmentForLiving(sw);
-        for (auto &s : segs) {
-            tokens.push_back(std::move(s));
-        }
-    }
-    if (tokens.empty()) {
-        return;
-    }
-    // KenLM retains only two words. Recover the actual committed clause
-    // only on a verified suffix, before any partially selected lattice words.
-    const auto &history = d_->committed;
-    if (committedCount && committedCount <= sentenceWords.size() &&
-        history.size() > committedCount && d_->sameSession(scopeKey, ctx.now) &&
-        std::equal(sentenceWords.begin(), sentenceWords.begin() + committedCount,
-                   history.end() - committedCount)) {
-        tokens.assign(history.begin(), history.end());
-        for (const auto &word : sentenceWords.subspan(committedCount)) {
-            for (auto &seg : m->segmentForLiving(word)) tokens.push_back(std::move(seg));
-        }
-    }
+    auto tokens = d_->composeTokens(*m, ctx, sentenceWords, committedCount);
+    if (tokens.empty()) return;
     // Reuses cached KV-Cache when sentenceWords unchanged (zero Transformer work!)
     syncKVCache(*m, d_->kv, d_->scratch, tokens);
 
@@ -2955,6 +3223,7 @@ bool PinyinLivingModel::undoCommit(const Context &ctx,
     }
     const int64_t targetCid = d_->lastCommitId;
     if (!it->second.l1.undoLast(targetCid)) return false;
+    it->second.style.rollback();
     it->second.l2.undoCommit(targetCid);
     it->second.l3a.undoLast(targetCid);
     std::erase_if(d_->mentions, [targetCid](const auto &m) { return m.commit == targetCid; });
@@ -2984,6 +3253,7 @@ void PinyinLivingModel::forgetWord(std::string_view word) {
         st.l2.forget(word);
         if (wid > 0) {
             st.l3a.forgetWordId(wid);
+            st.style.forget(wid);
         }
     }
 }
@@ -3014,6 +3284,7 @@ void PinyinLivingModel::mergeApp(std::string_view fromApp,
             auto &src = d_->scopes[srcKey];
             auto &dst = d_->scopes[dstKey];
             dst.lastTouch = std::max(dst.lastTouch, src.lastTouch);
+            dst.style.merge(src.style);
             // 1) Merge L1 (with cap enforcement)
             for (int oi = 0; oi < 3; ++oi) {
                 for (const auto &[ctxStr, bucket] : src.l1.orders[oi]) {
@@ -3273,6 +3544,18 @@ bool PinyinLivingModel::saveUserState(std::ostream &out) const {
                 return false;
             }
         }
+        const uint32_t words = static_cast<uint32_t>(st.style.counts.size());
+        if (!writePod(out, words)) return false;
+        for (const auto &[id, c] : st.style.counts) {
+            if (!writePod(out, id) || !writePod(out, c.start) ||
+                !writePod(out, c.inside)) return false;
+        }
+        const uint32_t edits = static_cast<uint32_t>(st.style.edits.size());
+        if (!writePod(out, edits)) return false;
+        for (const auto &e : st.style.edits) {
+            if (!writePod(out, e.from) || !writePod(out, e.to) ||
+                !writePod(out, e.votes)) return false;
+        }
     }
     return static_cast<bool>(out.flush());
 }
@@ -3281,11 +3564,11 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
     uint32_t magic = 0;
     uint32_t ver = 0;
     if (!readPod(in, magic) || magic != kUserMagic || !readPod(in, ver) ||
-        (ver != kUserVersionV1 && ver != kUserVersion)) {
+        (ver < kUserVersionV1 || ver > kUserVersion)) {
         return false;
     }
     ModelFingerprint fp{};
-    if (ver >= kUserVersion) {
+    if (ver >= 2) {
         if (!readPod(in, fp.V) || !readPod(in, fp.C) || !readPod(in, fp.dEmb) ||
             !readPod(in, fp.dModel) || !readPod(in, fp.vocabHash)) {
             return false;
@@ -3383,7 +3666,7 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
                 !readStr(in, st.l2.text[i]) || !readStr(in, st.l2.pinyin[i])) {
                 return false;
             }
-            if (ver >= kUserVersion) {
+            if (ver >= 2) {
                 if (!readStr(in, st.l2.initials[i])) {
                     return false;
                 }
@@ -3439,6 +3722,28 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
             }
             st.l3a.wordHits[wid] = cnt;
         }
+        if (ver >= 3) {
+            uint32_t words = 0, edits = 0;
+            if (!readPod(in, words) || words > ExpressionStyle::maxWords) return false;
+            for (uint32_t k = 0; k < words; ++k) {
+                int id;
+                ExpressionStyle::Counts c;
+                if (!readPod(in, id) || id <= 0 || id >= fp.V ||
+                    !readPod(in, c.start) || c.start < 0 || c.start > ExpressionStyle::maxWords ||
+                    !readPod(in, c.inside) || c.inside < 0 || c.inside > ExpressionStyle::maxWords ||
+                    !c.total() || !st.style.counts.emplace(id, c).second) return false;
+                st.style.observations += c.total();
+                if (st.style.observations > ExpressionStyle::maxWords) return false;
+            }
+            if (!readPod(in, edits) || edits > ExpressionStyle::maxEdits) return false;
+            for (uint32_t k = 0; k < edits; ++k) {
+                ExpressionStyle::Edit e;
+                if (!readPod(in, e.from) || e.from <= 0 || e.from >= fp.V ||
+                    !readPod(in, e.to) || e.to <= 0 || e.to >= fp.V || e.to == e.from ||
+                    !readPod(in, e.votes) || e.votes <= 0 || e.votes > 8) return false;
+                st.style.edits.push_back(e);
+            }
+        }
         loaded.emplace(std::move(key), std::move(st));
     }
 
@@ -3462,6 +3767,9 @@ PinyinLivingModel::Stats PinyinLivingModel::stats() const {
     for (const auto &[_, st] : d_->scopes) {
         s.episodes += st.l2.activeCount();
         s.updates += static_cast<size_t>(std::max(0, st.l3a.updates));
+        s.bytes += st.style.counts.size() * 32 + st.style.edits.capacity() * sizeof(ExpressionStyle::Edit)
+                   + st.style.undo.capacity() * sizeof(st.style.undo.front())
+                   + st.style.oldEdits.capacity() * sizeof(ExpressionStyle::Edit);
         s.bytes += st.l1.approxBytes() + st.l2.approxBytes() + st.l3a.approxBytes();
     }
     return s;

@@ -101,6 +101,11 @@ public:
                    std::string_view rawPinyin,
                    size_t maxResults = 3) const;
 
+    /// Whole-word hypotheses for the decoder, with exact syllable initials.
+    std::vector<Prediction> recallInitials(const Context &ctx,
+                                           std::span<const std::string> prior,
+                                           std::string_view raw) const;
+
     /// Score homophones with L0/L3a and L1. committedCount excludes any
     /// partially selected words, allowing verified reuse of the longer clause.
     void scoreCandidatesBatch(const Context &ctx,
@@ -118,14 +123,20 @@ public:
     /// Discard volatile context on focus, privacy, app or role boundaries.
     void endSession();
 
-    /// Roll back the most recent commit's L1/L2/L3a updates.
+    /// Accept one verified editor replacement for the most recent manual commit.
+    bool observeRewrite(const Context &ctx, uint64_t commitId,
+                        std::string_view before, std::string_view after);
+    void scoreStyleBatch(const Context &ctx, bool opener,
+                         std::span<const std::string_view> words,
+                         std::span<float> lifts) const;
+    /// Roll back the latest commit, including style and rewrite votes.
     bool undoLastCommit(const Context &ctx);
     /// Roll back only if the most recent commit matches `expectedCommitId`
     /// (or any latest commit if `expectedCommitId == 0`).
     bool undoCommit(const Context &ctx, uint64_t expectedCommitId);
     /// End the clause (send or punctuation), retaining session topic mentions.
     void breakSequence();
-    /// Permanently forget a phrase across L1, L2, and L3a (all scopes).
+    /// Forget a phrase across all layers, including rewrites (all scopes).
     void forgetWord(std::string_view word);
     /// Clear user state for a single app scope.
     void clearApp(std::string_view app);

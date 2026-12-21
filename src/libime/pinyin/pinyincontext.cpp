@@ -8,6 +8,7 @@
 #include <array>
 #include <cassert>
 #include <cstddef>
+#include <cmath>
 #include <deque>
 #include <functional>
 #include <iterator>
@@ -337,6 +338,7 @@ public:
     };
     std::deque<AuxSegmentGraph> auxGraphs_;
     std::deque<Lattice> auxLattices_;
+    std::vector<std::unique_ptr<PinyinLatticeNode>> livingNodes_;
     std::unordered_map<const LatticeNode *, PinyinCorrectionOp> auxCorrOps_;
     std::unordered_map<const LatticeNode *, size_t> auxFullSpanEnd_;
     std::unordered_set<const LatticeNode *> auxJianpinNodes_;
@@ -424,6 +426,7 @@ public:
         candidatesToCursorNeedUpdate_ = false;
         candidatesSet_.clear();
         candidatesToCursorSet_.clear();
+        livingNodes_.clear();
         auxLattices_.clear();
         auxGraphs_.clear();
         auxCorrOps_.clear();
@@ -2062,6 +2065,69 @@ void PinyinContext::update() {
             }
         }
 
+        // Living supplies complete word arcs before deduplication, scoring and
+        // the decoder's candidate quota. No additional full-pinyin beam searches.
+        const auto &opts = personal.habits().options();
+        const bool useSequence = useCandLearn && opts.enabled &&
+                                 personal.activeInputRole() != InputRole::SearchQuery;
+        const bool useLiving = useSequence && opts.livingModel && personal.living().isReady();
+        std::unordered_map<std::string, float> recalled;
+        const std::string_view raw(userInput());
+        if (useLiving && !d->sp_ && start == 0 && raw.size() >= 2 && raw.size() <= 5 &&
+            std::ranges::all_of(raw, [](char c) { return c >= 'a' && c <= 'z'; })) {
+            // Protect all exact spellings, including multi-syllable input like mama.
+            const auto &trie = PinyinSyllableTrie::instance();
+            std::array<bool, 6> complete{true};
+            for (size_t end = 1; end <= raw.size(); ++end) {
+                for (size_t from = 0; from < end; ++from) {
+                    if (!complete[from]) continue;
+                    const auto id = trie.findNode(raw.substr(from, end - from));
+                    if (id >= 0 && trie.node(id).isTerminal) {
+                        complete[end] = true;
+                        break;
+                    }
+                }
+            }
+            if (!complete[raw.size()]) {
+                const auto proposals = personal.living().recallInitials(
+                    personal.livingContext(), contextWords(), raw);
+                if (!proposals.empty()) {
+                    std::unordered_set<std::string> existing;
+                    for (const auto &c : d->candidates_) {
+                        if (isFullSpan(bos, fullEndSpan, c, d->effectiveCandidateEnd(c)) &&
+                            !d->isCandidateCorrection(c)) existing.insert(c.toString());
+                    }
+                    d->auxGraphs_.push_back({SegmentGraph(std::string(raw))});
+                    auto &g = d->auxGraphs_.back().graph;
+                    SegmentGraphPath path{&g.start()};
+                    for (size_t k = 1; k <= raw.size(); ++k) {
+                        g.addNext(k - 1, k);
+                        path.push_back(&g.ensureNode(k));
+                    }
+                    for (const auto &p : proposals) {
+                        std::vector<char> code;
+                        try {
+                            code = PinyinEncoder::encodeFullPinyin(p.pinyin);
+                        } catch (const std::invalid_argument &) {
+                            continue;
+                        }
+                        if (code.size() != 2 * raw.size()) continue;
+                        recalled.emplace(p.word, p.prob);
+                        if (!existing.insert(p.word).second) continue;
+                        auto data = std::make_unique<PinyinLatticeNodePrivate>(
+                            std::string_view(code.data(), code.size()), false);
+                        auto node = std::make_unique<PinyinLatticeNode>(
+                            p.word, d->ime_->model()->index(p.word), path, state,
+                            0.0F, std::move(data));
+                        const float score = d->ime_->model()->score(state, *node, node->state());
+                        node->setScore(score);
+                        d->candidates_.emplace_back(SentenceResult::Sentence{node.get()}, score);
+                        d->livingNodes_.push_back(std::move(node));
+                    }
+                }
+            }
+        }
+
         const bool hasEphemeral =
             useCandLearn && personal.ephemeralEntityCount() > 0;
         const bool hasTwinSignal =
@@ -2195,6 +2261,20 @@ void PinyinContext::update() {
                 }
             }
         }
+        if (!recalled.empty()) {
+            float anchor = -std::numeric_limits<float>::infinity();
+            for (const auto &c : d->candidates_) {
+                if (isCandFullSpan(c)) anchor = std::max(anchor, c.score());
+            }
+            for (auto &c : d->candidates_) {
+                if (!isCandFullSpan(c) || d->isCandidateCorrection(c)) continue;
+                const auto found = recalled.find(c.toString());
+                if (found != recalled.end()) {
+                    const float offset = 0.25F + 0.65F * std::log10(std::max(1e-5F, found->second));
+                    c.setScore(std::max(c.score(), anchor + offset));
+                }
+            }
+        }
         struct RankedCandidate {
             SentenceResult cand;
             bool fromNBest = false;
@@ -2325,10 +2405,6 @@ void PinyinContext::update() {
                 return !isCandFullSpan(rc.cand);
             });
 
-        const bool useSequence = useCandLearn && personal.habits().options().enabled &&
-                                 personal.activeInputRole() != InputRole::SearchQuery;
-        const bool useLiving = useSequence && personal.habits().options().livingModel &&
-                               personal.living().isReady();
         // Batch sequence & dynamic scene rerank (AdaptiveOrder 2..6-gram +
         // T-trigram backoff + 5-scene classifier + 128d semantic scene) on the
         // TOP 48 deduplicated full-span composing candidates.
@@ -2391,6 +2467,12 @@ void PinyinContext::update() {
                         std::span<const std::string_view>(wordViews.data(), bn),
                         std::span<float>(livingLifts.data(), bn), committedCount);
                 }
+                std::array<float, kMaxSeqBatch> style{};
+                if (useLiving && recalled.empty()) {
+                    personal.living().scoreStyleBatch(
+                        personal.livingContext(), seqCtxWords.empty(),
+                        std::span(wordViews).first(bn), std::span(style).first(bn));
+                }
                 if (useLiving && bn > 3) {
                     std::array<float, kMaxSeqBatch> topic{};
                     personal.living().scoreTopicsBatch(
@@ -2433,6 +2515,9 @@ void PinyinContext::update() {
                         const float liv = livingLifts[k] * wSeqCompose;
                         lift = std::max(lift, liv) +
                                0.25F * std::min(lift, liv);
+                    }
+                    if (style[k] > 0 && !isCandCorrection(ranked[k].cand)) {
+                        lift += 0.15F * style[k];
                     }
                     if (lift > 0.01F) {
                         ranked[k].cand.adjustScore(lift);

@@ -12,6 +12,11 @@ set(LIBIME_PINYIN_HDRS
     shuangpinprofile.h
     pinyincorrectionprofile.h
     pinyinpersonalprofile.h
+    pinyinhabits.h
+    pinyinliving.h
+    pinyinusertwin.h
+    pinyinsyllablefst.h
+    pinyintap.h
     ${CMAKE_CURRENT_BINARY_DIR}/libimepinyin_export.h
     )
 
@@ -27,6 +32,10 @@ set(LIBIME_PINYIN_SRCS
     pinyinprediction.cpp
     pinyincorrectionprofile.cpp
     pinyinpersonalprofile.cpp
+    pinyinhabits.cpp
+    pinyinliving.cpp
+    pinyinusertwin.cpp
+    pinyinsyllablefst.cpp
     )
 
 ecm_setup_version(PROJECT

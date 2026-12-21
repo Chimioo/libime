@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <fcitx-utils/macros.h>
@@ -17,10 +18,12 @@
 #include <libime/core/prediction.h>
 #include <libime/pinyin/libimepinyin_export.h>
 #include <libime/pinyin/pinyindictionary.h>
+#include <libime/pinyin/pinyinhabits.h>
 #include "libime/core/historybigram.h"
 
 namespace libime {
 
+class PinyinPersonalProfile;
 class PinyinPredictionPrivate;
 
 enum class PinyinPredictionSource { Model, Dictionary };
@@ -38,6 +41,35 @@ public:
      * Set the pinyin dictionary used for prediction.
      */
     void setPinyinDictionary(const PinyinDictionary *dict);
+
+    /**
+     * Optionally attach personal profile (Mio-HBT UserTwin + L0 ephemeral
+     * entities) so next-word predictions benefit from Persona + 24-dim Topic
+     * + HPYP reranking.
+     */
+    void setPersonalProfile(const PinyinPersonalProfile *profile);
+
+    using Candidates = std::vector<std::pair<std::string, PinyinPredictionSource>>;
+    using ScoredCandidates =
+        std::vector<std::tuple<std::string, float, PinyinPredictionSource>>;
+    static void blendHabitsScored(ScoredCandidates &candidates,
+                                  PinyinHabitMemory::Exposure &exposure,
+                                  size_t limit);
+
+    /**
+     * Predict from model and pinyin dictionary, preserving calibrated log10
+     * scores alongside prediction source metadata.
+     */
+    ScoredCandidates
+    predictWithScore(const State &state,
+                     const std::vector<std::string> &sentence,
+                     std::string_view lastEncodedPinyin, size_t maxSize = 0);
+
+    ScoredCandidates
+    predictWithScore(
+        const State &state,
+        const std::vector<libime::HistoryBigram::WordWithCode> &sentence,
+        size_t maxSize = 0);
 
     /**
      * Predict from model and pinyin dictionary for the last sentnce being type.

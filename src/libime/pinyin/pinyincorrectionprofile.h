@@ -6,7 +6,10 @@
 #ifndef _FCITX_LIBIME_PINYIN_PINYINCORRECTIONPROFILE_H_
 #define _FCITX_LIBIME_PINYIN_PINYINCORRECTIONPROFILE_H_
 
+#include <cstdint>
 #include <memory>
+#include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <fcitx-utils/macros.h>
@@ -26,14 +29,30 @@ enum class BuiltinPinyinCorrectionProfile {
      */
     Qwerty,
     /**
-     * Smart correction based on 2D QWERTY geometry with tiered penalties.
-     *
-     * Close neighbors use a small penalty so strong language-model
-     * candidates can still win.
+     * Spatial-driven smart correction based on 2D QWERTY geometry with
+     * compact ranked typo index and continuous touch-likelihood scoring.
      *
      * @since 1.1.18
      */
     SmartQwerty,
+};
+
+enum class SmartTypoKind : uint8_t {
+    CloseSub = 1,
+    Swap = 2,
+    Double = 3,
+    FarSub = 4,
+    Omit = 5,
+    OmitInitialAmbiguous = 6,
+    Insert = 7,
+};
+
+struct LIBIMEPINYIN_EXPORT SmartSyllableEntry {
+    PinyinInitial initial = PinyinInitial::Invalid;
+    PinyinFinal final = PinyinFinal::Invalid;
+    PinyinFuzzyFlags flags{PinyinFuzzyFlag::None};
+    SmartTypoKind kind = SmartTypoKind::CloseSub;
+    uint8_t rank = 0;
 };
 
 class PinyinCorrectionProfilePrivate;
@@ -66,25 +85,57 @@ public:
     virtual ~PinyinCorrectionProfile();
 
     /**
-     * Return the updated pinyin map
+     * Return the updated pinyin map.
      *
-     * New entries will be marked with PinyinFuzzyFlag::Correction for custom
-     * mappings, or PinyinFuzzyFlag::SmartCorrection /
-     * PinyinFuzzyFlag::SmartCorrectionFar for the built-in Qwerty profile
-     * (2D keyboard geometry with tiered penalties).
+     * For SmartQwerty, this remains compact (standard PinyinMap) while typo
+     * candidates live in the ranked, deduplicated smartTypoEntries() index.
      *
      * @see getPinyinMapV2
      */
     const PinyinMap &pinyinMap() const;
+
     /**
      * Return the correction mapping.
      *
      * E.g. w may be corrected to q,e, the mapping will contain {'w': ['q',
      * 'e']}.
-     *
-     * @see getPinyinMapV2
      */
     const std::unordered_map<char, std::vector<char>> &correctionMap() const;
+
+    /**
+     * Return ranked, deduplicated smart typo syllable candidates for raw
+     * segment `pinyin` (zero-allocation lookup). Empty for non-Smart profiles.
+     */
+    std::span<const SmartSyllableEntry>
+    smartTypoEntries(std::string_view pinyin) const;
+
+    /**
+     * Fast check whether `pinyin` has at least one smart typo candidate allowed
+     * by `flags`.
+     */
+    bool hasSmartTypo(std::string_view pinyin, PinyinFuzzyFlags flags) const;
+
+    /**
+     * Return whether pinyin is a valid standard complete syllable (ignoring
+     * fuzzy/typo expansions).
+     */
+    bool isValidExactSyllable(std::string_view pinyin) const;
+
+    /**
+     * Return whether two lowercase ASCII keys are close 2D neighbors on this
+     * profile's keyboard geometry.
+     */
+    bool isCloseNeighbor(char a, char b) const;
+
+    /**
+     * Return whether two lowercase ASCII keys are close or far 2D neighbors.
+     */
+    bool isNeighbor(char a, char b) const;
+
+    /**
+     * Return whether this profile uses SmartQwerty spatial-driven scoring.
+     */
+    bool isSmart() const;
 
 private:
     FCITX_DECLARE_PRIVATE(PinyinCorrectionProfile);

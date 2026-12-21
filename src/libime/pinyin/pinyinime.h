@@ -74,6 +74,7 @@ public:
 
     void setAdaptiveCorrectionLearning(bool enabled);
     bool adaptiveCorrectionLearning() const;
+    float exactCorrectionMargin() const;
     void setAdaptiveCandidateLearning(bool enabled);
     bool adaptiveCandidateLearning() const;
     void setAdaptiveBackspaceLearning(bool enabled);

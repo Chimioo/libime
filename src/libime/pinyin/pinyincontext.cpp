@@ -5,13 +5,17 @@
  */
 #include "pinyincontext.h"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <list>
 #include <memory>
+#include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -36,12 +40,14 @@
 #include "libime/core/segmentgraph.h"
 #include "libime/core/userlanguagemodel.h"
 #include "libime/pinyin/constants.h"
+#include "pinyincorrectionprofile.h"
 #include "pinyindecoder.h"
 #include "pinyindecoder_p.h"
 #include "pinyinencoder.h"
 #include "pinyinime.h"
 #include "pinyinmatchstate.h"
 #include "pinyinpersonalprofile.h"
+#include "pinyinsyllablefst.h"
 
 namespace libime {
 
@@ -52,16 +58,35 @@ extractSentenceOps(const SegmentGraph &segs, const SentenceResult &cand) {
     std::vector<PinyinCorrectionOp> ops;
     for (const auto *node : cand.sentence()) {
         const auto &pNode = node->as<PinyinLatticeNode>();
-        if (!pNode.isCorrection()) {
+        if (!pNode.isCorrection() || pNode.isSoftPhonology()) {
+            continue;
+        }
+        const auto recordedOps = pNode.correctionOps();
+        if (!recordedOps.empty()) {
+            ops.insert(ops.end(), recordedOps.begin(), recordedOps.end());
             continue;
         }
         const auto &path = node->path();
         const auto &encoded = pNode.encodedPinyin();
-        if (path.size() < 2 || (path.size() - 1) * 2 != encoded.size()) {
+        std::vector<std::pair<size_t, size_t>> segsNoSep;
+        if (path.size() >= 2) {
+            segsNoSep.reserve(path.size() - 1);
+            for (size_t k = 0; k + 1 < path.size(); k++) {
+                const size_t s = path[k]->index();
+                const size_t e = path[k + 1]->index();
+                if (s > e || e > segs.size()) {
+                    continue;
+                }
+                if (segs.segment(s, e) != "'") {
+                    segsNoSep.emplace_back(s, e);
+                }
+            }
+        }
+        if (segsNoSep.empty() || segsNoSep.size() * 2 != encoded.size()) {
             continue;
         }
-        for (size_t k = 0; k + 1 < path.size(); k++) {
-            auto rawSyl = segs.segment(path[k]->index(), path[k + 1]->index());
+        for (size_t k = 0; k < segsNoSep.size(); k++) {
+            auto rawSyl = segs.segment(segsNoSep[k].first, segsNoSep[k].second);
             auto targetSyl =
                 PinyinEncoder::decodeFullPinyin(&encoded[k * 2], 2);
             if (auto op = extractCorrectionOp(rawSyl, targetSyl)) {
@@ -72,30 +97,72 @@ extractSentenceOps(const SegmentGraph &segs, const SentenceResult &cand) {
     return ops;
 }
 
+float sentenceCorrCost(const SentenceResult &cand) {
+    float total = 0.0F;
+    for (const auto *node : cand.sentence()) {
+        const auto &pNode = node->as<PinyinLatticeNode>();
+        if (pNode.isCorrection()) {
+            total += pNode.corrCost();
+        }
+    }
+    return total;
+}
+
+bool arcListsEqual(const std::vector<ScoredPhoneticArc> &a,
+                   const std::vector<ScoredPhoneticArc> &b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].initial1 != b[i].initial1 || a[i].final1 != b[i].final1 ||
+            a[i].initial2 != b[i].initial2 || a[i].final2 != b[i].final2 ||
+            a[i].isCorrection != b[i].isCorrection ||
+            a[i].requiresMultiSyllable != b[i].requiresMultiSyllable ||
+            std::abs(a[i].extraCost - b[i].extraCost) > 1e-4F ||
+            std::abs(a[i].corrCost - b[i].corrCost) > 1e-4F) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::string_view candidateRawSegment(const SegmentGraph &segs,
-                                     const SentenceResult &cand) {
+                                     const SentenceResult &cand,
+                                     size_t endOverride = 0) {
     if (cand.sentence().empty()) {
         return {};
     }
     const size_t startIdx = cand.sentence().front()->from()->index();
-    const size_t endIdx = cand.sentence().back()->to()->index();
+    const size_t endIdx =
+        endOverride > 0 ? endOverride : cand.sentence().back()->to()->index();
     if (endIdx <= startIdx || endIdx > segs.size()) {
         return {};
     }
     return segs.segment(startIdx, endIdx);
 }
 
-bool isFullSpanSingleSyllableExact(const SegmentGraphNode *bos, size_t fullEnd,
+bool isFullSpanSingleSyllableExact(const SegmentGraphNode * /*bos*/,
+                                   size_t fullEnd,
                                    const SentenceResult &cand) {
     if (cand.sentence().size() != 1) {
         return false;
     }
     const auto *node = cand.sentence().front();
-    if (node->from() != bos || node->to()->index() != fullEnd) {
+    if (node->from()->index() != 0 || node->to()->index() != fullEnd) {
         return false;
     }
     const auto &pNode = node->as<PinyinLatticeNode>();
     return !pNode.isCorrection() && pNode.encodedPinyin().size() == 2;
+}
+
+bool isFullSpan(const SegmentGraphNode * /*bos*/, size_t fullEnd,
+                const SentenceResult &cand, size_t endOverride = 0) {
+    if (cand.sentence().empty()) {
+        return false;
+    }
+    const size_t endIdx =
+        endOverride > 0 ? endOverride : cand.sentence().back()->to()->index();
+    return cand.sentence().front()->from()->index() == 0 && endIdx == fullEnd;
 }
 
 } // namespace
@@ -111,6 +178,8 @@ enum class SelectedPinyinType {
     Normal,
     Custom,
     Separator,
+    PersonalPhrase,
+    ScopedRecall,
 };
 
 // Get encoded full pinyin.
@@ -172,25 +241,26 @@ CandidateDedupByPinyin candidateDedupByPinyin(const SentenceResult &candidate) {
 
 struct CandidateDedupBySelectRange {
     std::string text_;
-    std::string end_;
+    size_t end_ = 0;
 
     bool operator==(const CandidateDedupBySelectRange &other) const {
-        return text_ == other.text_ && end_ == other.end_;
+        return end_ == other.end_ && text_ == other.text_;
     }
 };
 
 struct CandidateDedupBySelectRangeHash {
     size_t operator()(const CandidateDedupBySelectRange &key) const {
         size_t seed = std::hash<std::string>()(key.text_);
-        boost::hash_combine(seed, std::hash<std::string>()(key.end_));
+        boost::hash_combine(seed, key.end_);
         return seed;
     }
 };
 
 CandidateDedupBySelectRange
-candidateDedupBySelectRange(const SentenceResult &candidate) {
+candidateDedupBySelectRange(const SentenceResult &candidate,
+                            size_t endOverride = 0) {
     return {.text_ = candidate.toString(),
-            .end_ = std::to_string(candidateSelectTo(candidate))};
+            .end_ = endOverride > 0 ? endOverride : candidateSelectTo(candidate)};
 }
 
 bool hasCorrection(const SentenceResult &candidate) {
@@ -210,12 +280,14 @@ public:
     std::vector<std::vector<SelectedPinyin>> selected_;
 
     bool sp_ = false;
+    bool sensitiveField_ = false;
     int maxSentenceLength_ = -1;
     PinyinIME *ime_;
     SegmentGraph segs_;
     Lattice lattice_;
     PinyinMatchState matchState_;
     std::vector<SentenceResult> candidates_;
+    std::vector<float> cachedCandidatePersonalScores_;
     std::unordered_set<std::string> candidatesSet_;
     mutable bool candidatesToCursorNeedUpdate_ = true;
     mutable std::vector<SentenceResult> candidatesToCursor_;
@@ -231,12 +303,96 @@ public:
         std::string chosenWord;
         std::string skippedTopWord;
         std::string skippedTopPinyin;
+        std::string runnerUpWord;
+        std::string prevWord;
+        struct IntraNodeCtxPair {
+            std::string prevWord;
+            std::string targetPinyin;
+            std::string chosenWord;
+            std::string skippedWord;
+        };
+        std::vector<IntraNodeCtxPair> intraNodePairs;
         bool wasCorrection = false;
+        bool skippedTopWasCorrection = false;
+        PinyinCorrectionFeedback correctionFeedback =
+            PinyinCorrectionFeedback::None;
+        int displayedRank = 0;
+        bool rerankPromotedTop = false;
+        std::vector<std::pair<std::string, std::string>> skippedRunners;
     };
     std::vector<PendingPersonalObs> pendingObs_;
+    PinyinContext::DisplayRerankSnapshot displaySnapshot_;
     std::string backtrackPeakRaw_;
+    std::vector<std::string> backtrackPeakCandidates_;
     size_t backtrackStartOffset_ = 0;
     bool backtracking_ = false;
+    std::vector<PinyinTapHint> tapHints_;
+    std::optional<PinyinTapHint> queuedTapHint_;
+    std::optional<std::span<const PinyinTapHint>> overrideTapHints_;
+    uint64_t lastScoringRevision_ = 0;
+    std::string lastLeadingPrevWord_;
+    float effectiveExactProtectMargin_ = 1.45F;
+    struct AuxSegmentGraph {
+        SegmentGraph graph;
+    };
+    std::deque<AuxSegmentGraph> auxGraphs_;
+    std::deque<Lattice> auxLattices_;
+    std::unordered_map<const LatticeNode *, PinyinCorrectionOp> auxCorrOps_;
+    std::unordered_map<const LatticeNode *, size_t> auxFullSpanEnd_;
+    std::unordered_set<const LatticeNode *> auxJianpinNodes_;
+    PinyinContext::LastLearnRecord lastLearnRecord_;
+    std::string pendingTwinBeforeText_;
+    float pendingTwinChooseLatencyMs_ = 0.0F;
+    float pendingTwinSelfInfo_ = 0.0F;
+
+    std::string currentLeadingPrevWord() const {
+        for (auto it = selected_.rbegin(); it != selected_.rend(); ++it) {
+            for (auto itemIt = it->rbegin(); itemIt != it->rend(); ++itemIt) {
+                if (itemIt->type_ != SelectedPinyinType::Separator &&
+                    !itemIt->word_.word().empty()) {
+                    return itemIt->word_.word();
+                }
+            }
+        }
+        if (!contextWords_.empty()) {
+            return contextWords_.back().word();
+        }
+        return {};
+    }
+
+    size_t effectiveCandidateEnd(const SentenceResult &cand) const {
+        if (cand.sentence().empty()) {
+            return 0;
+        }
+        const auto *last = cand.sentence().back();
+        if (auto it = auxFullSpanEnd_.find(last);
+            it != auxFullSpanEnd_.end()) {
+            return it->second;
+        }
+        return last->to()->index();
+    }
+
+    bool isAuxBacktrackCandidate(const SentenceResult &cand) const {
+        if (cand.sentence().empty()) {
+            return false;
+        }
+        const auto *last = cand.sentence().back();
+        return auxFullSpanEnd_.contains(last) && !auxJianpinNodes_.contains(last);
+    }
+
+    bool isCandidateCorrection(const SentenceResult &cand) const {
+        return hasCorrection(cand) || isAuxBacktrackCandidate(cand) ||
+               std::ranges::any_of(cand.sentence(), [this](const LatticeNode *n) {
+                   return auxCorrOps_.contains(n);
+               });
+    }
+
+    std::span<const PinyinTapHint> activeTapHintsSub(size_t offset) const {
+        if (offset >= tapHints_.size()) {
+            return {};
+        }
+        return std::span<const PinyinTapHint>(tapHints_).subspan(offset);
+    }
 
     size_t alignCursorToNextSegment() const {
         FCITX_Q();
@@ -263,10 +419,17 @@ public:
 
     void clearCandidates() {
         candidates_.clear();
+        cachedCandidatePersonalScores_.clear();
         candidatesToCursor_.clear();
         candidatesToCursorNeedUpdate_ = false;
         candidatesSet_.clear();
         candidatesToCursorSet_.clear();
+        auxLattices_.clear();
+        auxGraphs_.clear();
+        auxCorrOps_.clear();
+        auxFullSpanEnd_.clear();
+        auxJianpinNodes_.clear();
+        displaySnapshot_ = {};
     }
 
     void updateCandidatesToCursor() const {
@@ -310,15 +473,23 @@ public:
         }
         for (const auto &candidate : candidates_) {
             const auto &sentence = candidate.sentence();
+            if (sentence.empty()) {
+                continue;
+            }
+            if (auxFullSpanEnd_.contains(sentence.back()) &&
+                effectiveCandidateEnd(candidate) + start > currentCursor) {
+                continue;
+            }
             if (sentence.size() == 1) {
-                if (candidateSelectTo(candidate) + start > currentCursor) {
+                if (effectiveCandidateEnd(candidate) + start > currentCursor) {
                     continue;
                 }
                 insertCandidate(candidate);
             } else if (sentence.size() > 1) {
                 auto newSentence = sentence;
                 while (!newSentence.empty() &&
-                       candidateSelectTo(candidate) + start > currentCursor) {
+                       newSentence.back()->to()->index() + start >
+                           currentCursor) {
                     newSentence.pop_back();
                 }
                 if (!newSentence.empty()) {
@@ -362,42 +533,327 @@ public:
             }
         }
 
+        if (!q->selected()) {
+            // Reset incremental lattice & match paths so remaining syllables
+            // always decode conditioned on the newly selected prefix state.
+            lattice_.clear();
+            matchState_.clearPaths();
+            segs_ = SegmentGraph();
+        }
         q->update();
     }
 
     void select(const SentenceResult &sentence) {
         FCITX_Q();
         PendingPersonalObs obs;
-        const bool collectCorr = ime_->adaptiveCorrectionLearning() && !sp_;
+        const bool collectCorr = ime_->adaptiveCorrectionLearning();
         const bool collectCand = ime_->adaptiveCandidateLearning();
         if ((collectCorr || collectCand) && !sentence.sentence().empty()) {
+            obs.prevWord = currentLeadingPrevWord();
             obs.chosenWord = sentence.toString();
-            obs.rawInput = std::string(candidateRawSegment(segs_, sentence));
+            const size_t effEnd = effectiveCandidateEnd(sentence);
+            obs.rawInput =
+                std::string(candidateRawSegment(segs_, sentence, effEnd));
             obs.targetPinyin = q->candidateFullPinyin(sentence);
-            obs.wasCorrection = hasCorrection(sentence);
-            if (collectCorr && obs.wasCorrection) {
-                obs.confirmedOps = extractSentenceOps(segs_, sentence);
+            std::vector<PinyinCorrectionOp> auxOps;
+            for (const auto *node : sentence.sentence()) {
+                if (auto it = auxCorrOps_.find(node); it != auxCorrOps_.end()) {
+                    auxOps.push_back(it->second);
+                }
             }
-            if (!candidates_.empty()) {
-                const auto &topCand = candidates_.front();
-                auto topWord = topCand.toString();
-                if (topWord != obs.chosenWord) {
-                    obs.skippedTopWord = std::move(topWord);
-                    obs.skippedTopPinyin = q->candidateFullPinyin(topCand);
-                    if (collectCorr && !obs.wasCorrection &&
-                        hasCorrection(topCand)) {
-                        obs.rejectedOps = extractSentenceOps(segs_, topCand);
+            const bool isAuxBt = isAuxBacktrackCandidate(sentence);
+            obs.wasCorrection = hasCorrection(sentence) || !auxOps.empty() || isAuxBt;
+            if (collectCorr && !sp_ && obs.wasCorrection) {
+                if (!isAuxBt) {
+                    obs.confirmedOps = extractSentenceOps(segs_, sentence);
+                } else if (obs.targetPinyin.find('\'') == std::string::npos) {
+                    if (auto op = extractCorrectionOp(obs.rawInput, obs.targetPinyin)) {
+                        obs.confirmedOps.push_back(*op);
+                    }
+                }
+                obs.confirmedOps.insert(obs.confirmedOps.end(), auxOps.begin(),
+                                        auxOps.end());
+            }
+            const size_t chosenSpan = effEnd;
+            const auto &activeCands =
+                needCandidatesToCursor() ? candidatesToCursor_ : candidates_;
+            int chosenCandIdx = -1;
+            for (size_t i = 0; i < activeCands.size(); ++i) {
+                if (&activeCands[i] == &sentence) {
+                    chosenCandIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (chosenCandIdx < 0) {
+                for (size_t i = 0; i < activeCands.size(); ++i) {
+                    if (effectiveCandidateEnd(activeCands[i]) == chosenSpan &&
+                        activeCands[i].toString() == obs.chosenWord) {
+                        chosenCandIdx = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+
+            auto isCandCorr = [this](const SentenceResult &cand) {
+                return isCandidateCorrection(cand);
+            };
+            const SentenceResult *shownTop = nullptr;
+
+            if (displaySnapshot_.valid &&
+                !displaySnapshot_.displayToCandidateIdx.empty()) {
+                obs.rerankPromotedTop = displaySnapshot_.rerankChangedTop;
+                int displayedRank = -1;
+                if (chosenCandIdx >= 0) {
+                    for (size_t r = 0;
+                         r < displaySnapshot_.displayToCandidateIdx.size();
+                         ++r) {
+                        if (displaySnapshot_.displayToCandidateIdx[r] ==
+                            chosenCandIdx) {
+                            displayedRank = static_cast<int>(r);
+                            break;
+                        }
+                    }
+                }
+                if (displayedRank < 0) {
+                    displayedRank = chosenCandIdx >= 0 ? chosenCandIdx : 0;
+                }
+                obs.displayedRank = displayedRank;
+
+                const int topIdx = displaySnapshot_.displayedTopCandidateIdx;
+                if (topIdx >= 0 &&
+                    static_cast<size_t>(topIdx) < activeCands.size()) {
+                    shownTop = &activeCands[topIdx];
+                }
+                const bool topMatchesChosen =
+                    (displayedRank == 0) ||
+                    (displaySnapshot_.displayedTopWord == obs.chosenWord);
+
+                if (!topMatchesChosen) {
+                    const bool topSameSpan =
+                        shownTop != nullptr &&
+                        effectiveCandidateEnd(*shownTop) == chosenSpan;
+                    if (topSameSpan) {
+                        obs.skippedTopWord = displaySnapshot_.displayedTopWord;
+                        obs.skippedTopPinyin =
+                            displaySnapshot_.displayedTopPinyin;
+                        const auto &topCand = *shownTop;
+                        if (obs.skippedTopWord.empty()) {
+                            obs.skippedTopWord = topCand.toString();
+                        }
+                        if (obs.skippedTopPinyin.empty()) {
+                            obs.skippedTopPinyin =
+                                q->candidateFullPinyin(topCand);
+                        }
+                        obs.skippedTopWasCorrection = isCandCorr(topCand);
+                    }
+                    // Pairwise Top-K skipped runners (display ranks 1..min(rank-1, 3)).
+                    const int maxRunner = std::min(displayedRank, 4);
+                    for (int r = 1; r < maxRunner; ++r) {
+                        if (static_cast<size_t>(r) >=
+                            displaySnapshot_.displayToCandidateIdx.size()) {
+                            break;
+                        }
+                        const int cIdx =
+                            displaySnapshot_.displayToCandidateIdx[r];
+                        if (cIdx >= 0 &&
+                            static_cast<size_t>(cIdx) < activeCands.size()) {
+                            const auto &rc = activeCands[cIdx];
+                            if (effectiveCandidateEnd(rc) == chosenSpan) {
+                                auto w = rc.toString();
+                                if (w != obs.chosenWord) {
+                                    if (obs.skippedTopWord.empty()) {
+                                        obs.skippedTopWord = std::move(w);
+                                        obs.skippedTopPinyin =
+                                            q->candidateFullPinyin(rc);
+                                        obs.skippedTopWasCorrection =
+                                            isCandCorr(rc);
+                                    } else {
+                                        obs.skippedRunners.emplace_back(
+                                            q->candidateFullPinyin(rc),
+                                            std::move(w));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Picking the #1 partial-span candidate when display rank 0
+                    // was a longer span is NOT a Lattice/Rerank stage loss!
+                    if (!topSameSpan && obs.skippedTopWord.empty()) {
+                        obs.displayedRank = 0;
+                    }
+                } else if (displayedRank == 0) {
+                    // Record same-span display rank-1 runner-up so Mio-HBT can
+                    // perform unbiased Top-1 counterfactual trust evaluation.
+                    for (size_t r = 1;
+                         r < displaySnapshot_.displayToCandidateIdx.size() &&
+                         r <= 4;
+                         ++r) {
+                        const int cIdx =
+                            displaySnapshot_.displayToCandidateIdx[r];
+                        if (cIdx >= 0 &&
+                            static_cast<size_t>(cIdx) < activeCands.size()) {
+                            const auto &rc = activeCands[cIdx];
+                            if (effectiveCandidateEnd(rc) == chosenSpan) {
+                                auto w = rc.toString();
+                                if (w != obs.chosenWord) {
+                                    obs.runnerUpWord = std::move(w);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (!activeCands.empty()) {
+                    shownTop = &activeCands.front();
+                }
+                int sameSpanRank = 0;
+                bool foundChosen = false;
+                for (const auto &topCand : activeCands) {
+                    if (effectiveCandidateEnd(topCand) != chosenSpan) {
+                        continue;
+                    }
+                    auto topWord = topCand.toString();
+                    if (!foundChosen) {
+                        if (topWord == obs.chosenWord) {
+                            obs.displayedRank = sameSpanRank;
+                            foundChosen = true;
+                            if (sameSpanRank > 0) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if (sameSpanRank == 0) {
+                            obs.skippedTopWord = std::move(topWord);
+                            obs.skippedTopPinyin = q->candidateFullPinyin(topCand);
+                            const bool topIsCorr = isCandCorr(topCand);
+                            obs.skippedTopWasCorrection = topIsCorr;
+                        } else if (obs.skippedRunners.size() < 3) {
+                            obs.skippedRunners.emplace_back(
+                                q->candidateFullPinyin(topCand),
+                                std::move(topWord));
+                        }
+                        sameSpanRank++;
+                    } else if (topWord != obs.chosenWord) {
+                        // Record rank-1 runner-up on Rank-0 commits even when
+                        // displaySnapshot_ is absent (offline / non-Android runs).
+                        obs.runnerUpWord = std::move(topWord);
+                        break;
+                    }
+                }
+            }
+            // Detect intra-sentence contextual homophone divergence against
+            // shownTop (e.g. user picked "找+师姐" over "找+世界" on "zhaoshijie").
+            if (collectCand && obs.displayedRank > 0 && shownTop &&
+                sentence.sentence().size() >= 2 &&
+                shownTop->sentence().size() == sentence.sentence().size()) {
+                for (size_t k = 1; k < sentence.sentence().size(); ++k) {
+                    const auto *prevCh = sentence.sentence()[k - 1];
+                    const auto *prevTop = shownTop->sentence()[k - 1];
+                    const auto *curCh = sentence.sentence()[k];
+                    const auto *curTop = shownTop->sentence()[k];
+                    if (prevCh->word() == prevTop->word() &&
+                        !prevCh->word().empty() &&
+                        curCh->word() != curTop->word() &&
+                        !curCh->word().empty()) {
+                        const auto &encCh =
+                            curCh->as<PinyinLatticeNode>().encodedPinyin();
+                        const auto &encTop =
+                            curTop->as<PinyinLatticeNode>().encodedPinyin();
+                        if (!encCh.empty() && encCh == encTop) {
+                            obs.intraNodePairs.push_back(
+                                PendingPersonalObs::IntraNodeCtxPair{
+                                    prevCh->word(),
+                                    PinyinEncoder::decodeFullPinyin(encCh),
+                                    curCh->word(), curTop->word()});
+                        }
+                    }
+                }
+            }
+            if (collectCorr && shownTop &&
+                effectiveCandidateEnd(*shownTop) == chosenSpan) {
+                auto isExact = [&](const SentenceResult &cand) {
+                    if (effectiveCandidateEnd(cand) != chosenSpan ||
+                        isCandCorr(cand) ||
+                        std::ranges::any_of(cand.sentence(),
+                                            [this](const auto *n) {
+                                                return ime_->model()->isNodeUnknown(*n);
+                                            })) {
+                        return false;
+                    }
+                    const auto letters = std::views::filter(
+                        [](char ch) { return ch != '\''; });
+                    const auto target = q->candidateFullPinyin(cand);
+                    return !target.empty() &&
+                           std::ranges::equal(obs.rawInput | letters,
+                                              target | letters);
+                };
+                const bool fullSelection =
+                    q->selectedLength() == 0 && chosenSpan == q->size();
+                if (obs.displayedRank > 0 && isCandCorr(*shownTop) &&
+                    isExact(sentence)) {
+                    if (!sp_) {
+                        if (!isAuxBacktrackCandidate(*shownTop)) {
+                            obs.rejectedOps =
+                                extractSentenceOps(segs_, *shownTop);
+                        } else {
+                            const auto rejPy =
+                                q->candidateFullPinyin(*shownTop);
+                            if (rejPy.find('\'') == std::string::npos) {
+                                if (auto op = extractCorrectionOp(obs.rawInput,
+                                                                  rejPy)) {
+                                    obs.rejectedOps.push_back(*op);
+                                }
+                            }
+                        }
+                        for (const auto *n : shownTop->sentence()) {
+                            if (auto it = auxCorrOps_.find(n);
+                                it != auxCorrOps_.end()) {
+                                obs.rejectedOps.push_back(it->second);
+                            }
+                        }
+                    }
+                    if (fullSelection) {
+                        obs.correctionFeedback =
+                            PinyinCorrectionFeedback::Rejected;
+                    }
+                } else if (fullSelection && obs.wasCorrection) {
+                    if (obs.displayedRank > 0 && isExact(*shownTop)) {
+                        obs.correctionFeedback =
+                            PinyinCorrectionFeedback::Selected;
+                    } else if (obs.displayedRank == 0) {
+                        const bool hasExactAlternative = displaySnapshot_.valid
+                            ? std::ranges::any_of(
+                                  displaySnapshot_.displayToCandidateIdx,
+                                  [&](int index) {
+                                      return index >= 0 &&
+                                             static_cast<size_t>(index) <
+                                                 activeCands.size() &&
+                                             isExact(activeCands[index]);
+                                  })
+                            : std::ranges::any_of(activeCands, isExact);
+                        if (hasExactAlternative) {
+                            obs.correctionFeedback =
+                                PinyinCorrectionFeedback::Accepted;
+                        }
                     }
                 }
             }
         }
-        pendingObs_.push_back(std::move(obs));
         auto offset = q->selectedLength();
-        selectHelper([offset, &sentence,
+        const size_t totalEffEnd = effectiveCandidateEnd(sentence);
+        pendingObs_.push_back(std::move(obs));
+        selectHelper([offset, totalEffEnd, &sentence,
                       this](std::vector<SelectedPinyin> &selection) {
-            for (const auto &p : sentence.sentence()) {
+            const size_t nNodes = sentence.sentence().size();
+            for (size_t idx = 0; idx < nNodes; ++idx) {
+                const auto &p = sentence.sentence()[idx];
+                const size_t nodeEnd =
+                    (idx + 1 == nNodes)
+                        ? totalEffEnd
+                        : std::min(p->to()->index(), totalEffEnd);
                 selection.emplace_back(
-                    offset + p->to()->index(),
+                    offset + nodeEnd,
                     PinyinWordNode{
                         {p->word(), p->as<PinyinLatticeNode>().encodedPinyin()},
                         ime_->model()->index(p->word())},
@@ -408,32 +864,36 @@ public:
     }
 
     void selectCustom(size_t inputLength, std::string_view segment,
-                      std::string_view encodedPinyin) {
+                      std::string_view encodedPinyin,
+                      SelectedPinyinType type = SelectedPinyinType::Custom) {
         FCITX_Q();
         pendingObs_.emplace_back();
         auto offset = q->selectedLength();
         selectHelper([this, offset, &segment, inputLength,
-                      &encodedPinyin](std::vector<SelectedPinyin> &selection) {
+                      &encodedPinyin, type](std::vector<SelectedPinyin> &selection) {
             auto index = ime_->model()->index(segment);
             selection.emplace_back(
                 offset + inputLength,
                 PinyinWordNode{{segment, encodedPinyin}, index},
-                SelectedPinyinType::Custom);
+                type);
         });
     }
 
-    std::tuple<LearnWordResult, std::string> learnWord() {
+    std::tuple<LearnWordResult, std::string, std::string, std::string>
+    learnWord() {
         std::string ss;
         std::string pinyin;
         if (selected_.empty()) {
-            return {LearnWordResult::Ignored, ""};
+            return {LearnWordResult::Ignored, "", "", ""};
         }
         // don't learn existing word.
-        if (selected_.size() == 1 && selected_[0].size() == 1) {
-            return {LearnWordResult::Ignored, ""};
+        if (selected_.size() == 1 && selected_[0].size() == 1 &&
+            selected_[0][0].type_ != SelectedPinyinType::PersonalPhrase) {
+            return {LearnWordResult::Ignored, "", "", ""};
         }
         // Validate the learning word.
-        // All single || custom || length <= 4
+        // Allow 2..6 syllables for composite phrases (routed via L3 Staging),
+        // or all-single / custom selections.
         bool hasCustom = false;
         size_t totalPinyinLength = 0;
         bool isAllSingleWord = true;
@@ -453,19 +913,9 @@ public:
                 // We can't learn non pinyin word.
                 if (item.encodedPinyin().empty() ||
                     item.encodedPinyin().size() % 2 != 0) {
-                    return {LearnWordResult::Ignored, ""};
+                    return {LearnWordResult::Ignored, "", "", ""};
                 }
                 totalPinyinLength += item.encodedPinyin().size() / 2;
-            }
-        }
-
-        FCITX_Q();
-        if (!hasCustom) {
-            if ((!isAllSingleWord && totalPinyinLength > 4)) {
-                return {LearnWordResult::Ignored, ""};
-            }
-            if (ime_->model()->containsNonUnigram(q->selectedWords())) {
-                return {LearnWordResult::Ignored, ""};
             }
         }
 
@@ -484,9 +934,47 @@ public:
             }
         }
 
+        FCITX_Q();
+        const bool isMultiSelection = (selected_.size() >= 2);
+        const bool isStagedPhrase =
+            !hasCustom && ime_->adaptiveCandidateLearning() &&
+            ime_->personalProfile().hasStagingPhrase(pinyin, ss);
+        if (!hasCustom) {
+            if (!isAllSingleWord && totalPinyinLength > 6) {
+                return {LearnWordResult::Ignored, "", "", ""};
+            }
+            if (!isMultiSelection && !isStagedPhrase &&
+                ime_->model()->containsNonUnigram(q->selectedWords())) {
+                return {LearnWordResult::Ignored, "", "", ""};
+            }
+        }
+
         if (auto opt = ime_->dict()->lookupWord(PinyinDictionary::UserDict,
                                                 pinyin, ss)) {
-            return {LearnWordResult::Ignored, ""};
+            return {LearnWordResult::Ignored, "", "", ""};
+        }
+
+        // L3 Staging Buffer: require 2 confirmations before graduating normal
+        // composite phrases into permanent UserDict (prevents 1-time typo pollution
+        // while enabling 2..6 syllable names/terms to graduate cleanly).
+        // When candidate learning is disabled, never bypass staging into UserDict.
+        // When active app is isolated, keep composite phrases scoped in staging /
+        // habits / UserTwin instead of leaking them into the global UserDict!
+        if (!hasCustom) {
+            if (!ime_->adaptiveCandidateLearning()) {
+                return {LearnWordResult::Ignored, "", "", ""};
+            }
+            if (ime_->personalProfile().isActiveAppIsolated()) {
+                if (!ime_->personalProfile().hasStagingPhrase(pinyin, ss)) {
+                    ime_->personalProfile().observeCompositePhrase(pinyin, ss);
+                }
+                return {LearnWordResult::Ignored, "", pinyin, ss};
+            }
+            const bool shouldPromote =
+                ime_->personalProfile().observeCompositePhrase(pinyin, ss);
+            if (!shouldPromote) {
+                return {LearnWordResult::Ignored, "", pinyin, ss};
+            }
         }
 
         ime_->dict()->addWord(PinyinDictionary::UserDict, pinyin, ss,
@@ -496,7 +984,8 @@ public:
             pinyin, PinyinFuzzyFlag::VE_UE);
 
         return {hasCustom ? LearnWordResult::Custom : LearnWordResult::Normal,
-                std::string(encodedPinyin.data(), encodedPinyin.size())};
+                std::string(encodedPinyin.data(), encodedPinyin.size()),
+                pinyin, ss};
     }
 };
 
@@ -526,7 +1015,13 @@ PinyinContext::PinyinContext(PinyinIME *ime)
       d_ptr(std::make_unique<PinyinContextPrivate>(this, ime)) {
     FCITX_D();
     d->conn_.emplace_back(
-        ime->connect<PinyinIME::optionChanged>([this]() { clear(); }));
+        ime->connect<PinyinIME::optionChanged>([this]() {
+            FCITX_D();
+            clear();
+            // Ordinary edits may keep trie caches. Changing a correction
+            // layout, fuzzy flags or shuangpin mapping invalidates them too.
+            d->matchState_.clear();
+        }));
     d->conn_.emplace_back(
         ime->dict()->connect<PinyinDictionary::dictionaryChanged>(
             [this](size_t) {
@@ -548,6 +1043,29 @@ bool PinyinContext::useShuangpin() const {
     return d->sp_;
 }
 
+void PinyinContext::setSensitiveField(bool sensitive) {
+    FCITX_D();
+    if (d->sensitiveField_ != sensitive) {
+        d->sensitiveField_ = sensitive;
+        d->lattice_.clear();
+        d->matchState_.clear();
+        d->segs_ = SegmentGraph();
+    }
+}
+
+bool PinyinContext::sensitiveField() const {
+    FCITX_D();
+    return d->sensitiveField_;
+}
+
+void PinyinContext::clearBacktrackState() {
+    FCITX_D();
+    d->backtrackPeakRaw_.clear();
+    d->backtrackPeakCandidates_.clear();
+    d->backtrackStartOffset_ = 0;
+    d->backtracking_ = false;
+}
+
 void PinyinContext::setMaxSentenceLength(int length) {
     FCITX_D();
     d->maxSentenceLength_ = length;
@@ -561,6 +1079,17 @@ int PinyinContext::maxSentenceLength() const {
 
 bool PinyinContext::typeImpl(const char *s, size_t length) {
     FCITX_D();
+    // Hard byte-length cap to prevent unbounded input growth (e.g. long
+    // non-pinyin/ASCII runs where candidates_ is empty or bulk paste) from
+    // stalling the decoder or exhausting memory.
+    const size_t maxInputBytes =
+        d->maxSentenceLength_ > 0
+            ? std::max<size_t>(128,
+                               static_cast<size_t>(d->maxSentenceLength_) * 4)
+            : 256;
+    if (size() + length > maxInputBytes) {
+        return false;
+    }
     if (d->maxSentenceLength_ > 0 && !d->candidates_.empty()) {
         auto size = 0;
         for (const auto &s : d->candidates_[0].sentence()) {
@@ -574,8 +1103,33 @@ bool PinyinContext::typeImpl(const char *s, size_t length) {
         }
     }
     auto changed = cancelTill(cursor());
+    const size_t prevSize = size();
+    const size_t insertPos = std::min(cursor(), d->tapHints_.size());
     changed = InputBuffer::typeImpl(s, length) || changed;
+    const auto hintToInsert =
+        (d->queuedTapHint_ && length == 1) ? *d->queuedTapHint_ : PinyinTapHint{};
+    d->queuedTapHint_.reset();
     if (changed) {
+        if (size() == prevSize + length && length > 0) {
+            d->tapHints_.insert(d->tapHints_.begin() + insertPos, length,
+                                hintToInsert);
+        }
+        if (d->tapHints_.size() != size()) {
+            d->tapHints_.resize(size());
+        }
+        // If user extended their previous peak raw string as a strict prefix
+        // (e.g. "nihao" -> "nihaoma"), clear stale backtrack tracking so
+        // normal continuation editing never records as a typo backtrack.
+        if (d->backtracking_ && !d->backtrackPeakRaw_.empty() &&
+            selectedLength() == d->backtrackStartOffset_ &&
+            size() > d->backtrackStartOffset_) {
+            const auto curUnselected =
+                std::string_view(userInput()).substr(d->backtrackStartOffset_);
+            if (curUnselected.size() > d->backtrackPeakRaw_.size() &&
+                curUnselected.starts_with(d->backtrackPeakRaw_)) {
+                clearBacktrackState();
+            }
+        }
         update();
     }
     return changed;
@@ -595,6 +1149,7 @@ void PinyinContext::erase(size_t from, size_t to) {
 
     if (isExplicitClearAll) {
         d->backtrackPeakRaw_.clear();
+        d->backtrackPeakCandidates_.clear();
         d->backtrackStartOffset_ = 0;
         d->backtracking_ = false;
     } else if (!d->sp_ && from >= curSelLen && totalLen > curSelLen) {
@@ -603,6 +1158,13 @@ void PinyinContext::erase(size_t from, size_t to) {
             unselected.size() > d->backtrackPeakRaw_.size()) {
             d->backtrackPeakRaw_.assign(unselected);
             d->backtrackStartOffset_ = curSelLen;
+            d->backtrackPeakCandidates_.clear();
+            const size_t snapN = std::min<size_t>(d->candidates_.size(), 8);
+            d->backtrackPeakCandidates_.reserve(snapN);
+            for (size_t ci = 0; ci < snapN; ++ci) {
+                d->backtrackPeakCandidates_.push_back(
+                    d->candidates_[ci].toString());
+            }
         }
         d->backtracking_ = true;
     }
@@ -612,13 +1174,24 @@ void PinyinContext::erase(size_t from, size_t to) {
         d->clearCandidates();
         d->selected_.clear();
         d->pendingObs_.clear();
+        d->tapHints_.clear();
+        d->queuedTapHint_.reset();
         d->lattice_.clear();
-        d->matchState_.clear();
+        d->matchState_.clearPaths();
         d->segs_ = SegmentGraph();
     } else {
         cancelTill(from);
+        const size_t cFrom = std::min(from, d->tapHints_.size());
+        const size_t cTo = std::min(to, d->tapHints_.size());
+        if (cFrom < cTo) {
+            d->tapHints_.erase(d->tapHints_.begin() + cFrom,
+                               d->tapHints_.begin() + cTo);
+        }
     }
     InputBuffer::erase(from, to);
+    if (d->tapHints_.size() != size()) {
+        d->tapHints_.resize(size());
+    }
 
     if (!empty()) {
         update();
@@ -648,7 +1221,19 @@ int PinyinContext::pinyinBeforeCursor() const {
     }
     c -= len;
     if (!d->candidates_.empty()) {
-        for (const auto &s : d->candidates_[0].sentence()) {
+        const auto &topCand = d->candidates_[0];
+        const bool isRemappedOrSwapAux =
+            !topCand.sentence().empty() &&
+            (d->auxFullSpanEnd_.contains(topCand.sentence().back()) ||
+             std::ranges::any_of(topCand.sentence(), [d](const LatticeNode *n) {
+                 auto it = d->auxCorrOps_.find(n);
+                 return it != d->auxCorrOps_.end() &&
+                        it->second.type == PinyinCorrectionOpType::Swap;
+             }));
+        if (isRemappedOrSwapAux) {
+            return c > 0 ? static_cast<int>(len) : -1;
+        }
+        for (const auto &s : topCand.sentence()) {
             for (auto iter = s->path().begin(),
                       end = std::prev(s->path().end());
                  iter < end; iter++) {
@@ -672,7 +1257,19 @@ int PinyinContext::pinyinAfterCursor() const {
     }
     c -= len;
     if (!d->candidates_.empty()) {
-        for (const auto &s : d->candidates_[0].sentence()) {
+        const auto &topCand = d->candidates_[0];
+        const bool isRemappedOrSwapAux =
+            !topCand.sentence().empty() &&
+            (d->auxFullSpanEnd_.contains(topCand.sentence().back()) ||
+             std::ranges::any_of(topCand.sentence(), [d](const LatticeNode *n) {
+                 auto it = d->auxCorrOps_.find(n);
+                 return it != d->auxCorrOps_.end() &&
+                        it->second.type == PinyinCorrectionOpType::Swap;
+             }));
+        if (isRemappedOrSwapAux) {
+            return (len + c < size()) ? static_cast<int>(size()) : -1;
+        }
+        for (const auto &s : topCand.sentence()) {
             for (auto iter = s->path().begin(),
                       end = std::prev(s->path().end());
                  iter < end; iter++) {
@@ -732,13 +1329,48 @@ void PinyinContext::selectCandidatesToCursor(size_t idx) {
 void PinyinContext::selectCustom(size_t inputLength, std::string_view segment,
                                  std::string_view encodedPinyin) {
     FCITX_D();
-    if (inputLength == 0 && selectedLength() + inputLength > size()) {
+    if (inputLength == 0 || selectedLength() + inputLength > size()) {
         throw std::out_of_range("Invalid input length");
     }
     if (encodedPinyin.size() % 2 != 0) {
         throw std::invalid_argument("Invalid encoded pinyin");
     }
     d->selectCustom(inputLength, segment, encodedPinyin);
+}
+
+void PinyinContext::selectPersonalPhrase(size_t inputLength, std::string_view word,
+                                         std::string_view encodedPinyin, bool scoped) {
+    FCITX_D();
+    if (inputLength == 0 || inputLength != size() - selectedLength() ||
+        encodedPinyin.empty() || encodedPinyin.size() % 2 != 0) {
+        return;
+    }
+    PinyinContextPrivate::PendingPersonalObs personalObs;
+    if (!scoped && d->ime_->adaptiveCandidateLearning()) {
+        personalObs.prevWord = d->currentLeadingPrevWord();
+        personalObs.chosenWord.assign(word);
+        personalObs.rawInput =
+            std::string(std::string_view(userInput()).substr(selectedLength(),
+                                                             inputLength));
+        personalObs.targetPinyin =
+            PinyinEncoder::decodeFullPinyin(encodedPinyin);
+        if (d->displaySnapshot_.valid &&
+            !d->displaySnapshot_.displayedTopWord.empty() &&
+            d->displaySnapshot_.displayedTopWord != word) {
+            personalObs.displayedRank = 1;
+            personalObs.skippedTopWord = d->displaySnapshot_.displayedTopWord;
+            personalObs.skippedTopPinyin =
+                d->displaySnapshot_.displayedTopPinyin;
+        } else {
+            personalObs.displayedRank = 0;
+        }
+    }
+    d->selectCustom(inputLength, word, encodedPinyin,
+                    scoped ? SelectedPinyinType::ScopedRecall
+                           : SelectedPinyinType::PersonalPhrase);
+    if (!scoped && !personalObs.chosenWord.empty() && !d->pendingObs_.empty()) {
+        d->pendingObs_.back() = std::move(personalObs);
+    }
 }
 
 bool PinyinContext::cancelTill(size_t pos) {
@@ -767,7 +1399,7 @@ void PinyinContext::cancel() {
         // For example, cancel from (tao zi) tao zi to  tao zi tao zi.
         // Even if they share the same prefix, the start state won't be same.
         d->lattice_.clear();
-        d->matchState_.clear();
+        d->matchState_.clearPaths();
         d->segs_ = SegmentGraph();
     }
     update();
@@ -797,6 +1429,7 @@ State PinyinContext::state() const {
 
 void PinyinContext::update() {
     FCITX_D();
+    d->displaySnapshot_ = {};
     if (empty()) {
         clear();
         return;
@@ -805,19 +1438,61 @@ void PinyinContext::update() {
     if (selected()) {
         d->clearCandidates();
     } else {
+        const auto &personalForUpdate = d->ime_->personalProfile();
+        const std::string leadingPrevWord = d->currentLeadingPrevWord();
+        const auto scoringBatch = personalForUpdate.beginScoringBatch(
+            leadingPrevWord, d->sensitiveField_);
+        const uint64_t curScoringRev = personalForUpdate.scoringRevision();
+        const bool ctxPrevChanged =
+            personalForUpdate.hasEncodedContextualPrefs() &&
+            leadingPrevWord != d->lastLeadingPrevWord_;
+        if (curScoringRev != d->lastScoringRevision_ || ctxPrevChanged) {
+            d->lattice_.clear();
+            d->matchState_.clear();
+            d->segs_ = SegmentGraph();
+            d->lastScoringRevision_ = curScoringRev;
+            d->lastLeadingPrevWord_ = leadingPrevWord;
+        }
+
         size_t start = 0;
         State state = this->state();
         if (!d->selected_.empty()) {
             start = d->selected_.back().back().offset_;
         }
+        const auto corrProf = d->ime_->correctionProfile();
+        const bool hasSmartFlags = d->ime_->fuzzyFlags().testAny(PinyinFuzzyFlags{
+            PinyinFuzzyFlag::Correction,
+            PinyinFuzzyFlag::SmartCorrection,
+            PinyinFuzzyFlag::SmartCorrectionFar,
+            PinyinFuzzyFlag::SmartCorrectionAmbiguous,
+            PinyinFuzzyFlag::SmartCorrectionSwap,
+            PinyinFuzzyFlag::SmartCorrectionInsert,
+            PinyinFuzzyFlag::SmartCorrectionOmit,
+            PinyinFuzzyFlag::SmartCorrectionOmitInitialAmbiguous});
+        const bool useSmartFst =
+            !d->sp_ && corrProf && corrProf->isSmart() && hasSmartFlags;
+
         SegmentGraph newGraph;
+        PhoneticEdgeArcMap newArcs;
+        const bool hadSmartArcs = !d->matchState_.phoneticArcs().empty();
+        const bool allowPersonalRead = !d->sensitiveField_;
         if (auto spProfile = d->matchState_.shuangpinProfile()) {
             newGraph = PinyinEncoder::parseUserShuangpin(
                 userInput().substr(start), *spProfile, d->ime_->fuzzyFlags());
+        } else if (useSmartFst) {
+            newGraph = buildSmartPhoneticGraph(
+                userInput().substr(start), corrProf.get(),
+                d->ime_->fuzzyFlags(), d->activeTapHintsSub(start),
+                allowPersonalRead ? &d->ime_->personalProfile() : nullptr,
+                allowPersonalRead && d->ime_->adaptiveCorrectionLearning(),
+                &newArcs);
         } else {
             newGraph = PinyinEncoder::parseUserPinyin(
-                userInput().substr(start), d->ime_->correctionProfile().get(),
-                d->ime_->fuzzyFlags());
+                userInput().substr(start), corrProf.get(),
+                d->ime_->fuzzyFlags(), d->activeTapHintsSub(start),
+                (allowPersonalRead && d->ime_->adaptiveCorrectionLearning())
+                    ? &d->ime_->personalProfile()
+                    : nullptr);
         }
         d->segs_.merge(
             newGraph,
@@ -827,10 +1502,76 @@ void PinyinContext::update() {
             });
         auto &graph = d->segs_;
 
-        d->ime_->decoder()->decode(d->lattice_, d->segs_, d->ime_->nbest(),
-                                   state, d->ime_->maxDistance(),
-                                   d->ime_->minPath(), d->ime_->beamSize(),
-                                   d->ime_->frameSize(), &d->matchState_);
+        // Maintain 100% incremental cache soundness when surviving prefix
+        // edges change their FST arc sets (e.g. single-syllable -> multi-syllable
+        // transition or broken-span status update).
+        if (useSmartFst) {
+            if (hadSmartArcs) {
+                const auto &oldArcs = d->matchState_.phoneticArcs();
+                size_t minChangedIdx = graph.size() + 1;
+                for (size_t i = 0; i < graph.size() && i < minChangedIdx; ++i) {
+                    for (const auto &node : graph.nodes(i)) {
+                        for (const auto &nxt : node.nexts()) {
+                            const size_t to = nxt.index();
+                            if (to >= minChangedIdx) {
+                                continue;
+                            }
+                            const uint64_t key = packSegmentEdgeKey(i, to);
+                            const auto oldIt = oldArcs.find(key);
+                            const auto newIt = newArcs.find(key);
+                            const bool oldHas = (oldIt != oldArcs.end());
+                            const bool newHas = (newIt != newArcs.end());
+                            if (oldHas != newHas ||
+                                (oldHas &&
+                                 !arcListsEqual(oldIt->second, newIt->second))) {
+                                minChangedIdx = std::min(minChangedIdx, to);
+                            }
+                        }
+                    }
+                }
+                if (minChangedIdx <= graph.size()) {
+                    std::unordered_set<const SegmentGraphNode *> staleNodes;
+                    for (size_t idx = minChangedIdx; idx <= graph.size(); ++idx) {
+                        for (const auto &node : graph.nodes(idx)) {
+                            staleNodes.insert(&node);
+                        }
+                    }
+                    if (!staleNodes.empty()) {
+                        d->lattice_.discardNode(staleNodes);
+                        d->matchState_.discardNode(staleNodes);
+                    }
+                }
+            } else {
+                d->lattice_.clear();
+                d->matchState_.clearPaths();
+            }
+            d->matchState_.setPhoneticArcs(std::move(newArcs));
+        } else {
+            if (hadSmartArcs) {
+                d->lattice_.clear();
+                d->matchState_.clearPaths();
+                d->matchState_.clearPhoneticArcs();
+            }
+        }
+
+        const bool isSmartQwerty = hasSmartFlags;
+        const size_t effectiveNBest =
+            isSmartQwerty ? std::max<size_t>(d->ime_->nbest(), 3)
+                          : d->ime_->nbest();
+        const float effectiveMaxDistance =
+            isSmartQwerty ? std::max(d->ime_->maxDistance(), 2.2F)
+                          : d->ime_->maxDistance();
+        const size_t effectiveBeamSize =
+            isSmartQwerty ? std::max<size_t>(d->ime_->beamSize(), 12)
+                          : d->ime_->beamSize();
+        const size_t effectiveFrameSize =
+            isSmartQwerty ? std::max<size_t>(d->ime_->frameSize(), 18)
+                          : d->ime_->frameSize();
+
+        d->ime_->decoder()->decode(d->lattice_, d->segs_, effectiveNBest, state,
+                                   effectiveMaxDistance, d->ime_->minPath(),
+                                   effectiveBeamSize, effectiveFrameSize,
+                                   &d->matchState_);
 
         d->clearCandidates();
 
@@ -840,13 +1581,323 @@ void PinyinContext::update() {
         }
 
         const auto *bos = &graph.start();
+        const size_t fullEndSpan = graph.size();
 
-        const bool useCorrLearn =
-            d->ime_->adaptiveCorrectionLearning() && !d->sp_;
-        const bool useCandLearn = d->ime_->adaptiveCandidateLearning();
+        // Tier 0: Active Backtrack Injection — when raw input matches a
+        // previously backtracked typo (even 2-3 char exact-syllable typos like
+        // "nu" -> "ni"), actively decode the recorded targetPinyin directly!
+        if (allowPersonalRead && !d->sp_ &&
+            d->ime_->adaptiveBackspaceLearning() &&
+            d->ime_->personalProfile().backtrackCount() > 0) {
+            const auto btRaw = std::string_view(userInput()).substr(start);
+            if (btRaw.size() >= 2 && btRaw.size() <= 24) {
+                auto btInjections =
+                    d->ime_->personalProfile().backtrackMatchesForRaw(btRaw, 2);
+                if (!btInjections.empty()) {
+                    PinyinFuzzyFlags btFlags = d->ime_->fuzzyFlags();
+                    btFlags = btFlags.unset(PinyinFuzzyFlag::SmartCorrection);
+                    btFlags = btFlags.unset(PinyinFuzzyFlag::SmartCorrectionSwap);
+                    btFlags = btFlags.unset(PinyinFuzzyFlag::SmartCorrectionInsert);
+                    btFlags = btFlags.unset(PinyinFuzzyFlag::SmartCorrectionOmit);
+                    btFlags = btFlags.unset(
+                        PinyinFuzzyFlag::SmartCorrectionOmitInitialAmbiguous);
+                    PinyinMatchState btMatchState(this);
+                    for (const auto &bt : btInjections) {
+                        std::string strippedPy;
+                        strippedPy.reserve(bt.targetPinyin.size());
+                        for (char ch : bt.targetPinyin) {
+                            if (ch >= 'a' && ch <= 'z') {
+                                strippedPy.push_back(ch);
+                            } else if (ch >= 'A' && ch <= 'Z') {
+                                strippedPy.push_back(
+                                    static_cast<char>(ch - 'A' + 'a'));
+                            }
+                        }
+                        if (strippedPy.size() < 2 || strippedPy == btRaw) {
+                            continue;
+                        }
+                        SegmentGraph btG = PinyinEncoder::parseUserPinyin(
+                            strippedPy, nullptr, btFlags);
+                        if (btG.size() != strippedPy.size()) {
+                            continue;
+                        }
+                        d->auxGraphs_.push_back({std::move(btG)});
+                        d->auxLattices_.emplace_back();
+                        auto &btGraph = d->auxGraphs_.back().graph;
+                        auto &btLattice = d->auxLattices_.back();
+                        d->overrideTapHints_ =
+                            std::span<const PinyinTapHint>{};
+                        btMatchState.clearPaths();
+                        d->ime_->decoder()->decode(
+                            btLattice, btGraph, /*nbest=*/2, state,
+                            effectiveMaxDistance, d->ime_->minPath(), 8, 8,
+                            &btMatchState);
+                        d->overrideTapHints_.reset();
+                        bool keptBt = false;
+                        for (size_t bk = 0, be = btLattice.sentenceSize();
+                             bk < be; ++bk) {
+                            SentenceResult cand = btLattice.sentence(bk);
+                            if (!isFullSpan(&btGraph.start(), btGraph.size(),
+                                            cand)) {
+                                continue;
+                            }
+                            cand.adjustScore(-0.35F);
+                            d->auxFullSpanEnd_[cand.sentence().back()] =
+                                fullEndSpan;
+                            d->candidates_.push_back(std::move(cand));
+                            keptBt = true;
+                        }
+                        if (!keptBt) {
+                            d->auxLattices_.pop_back();
+                            d->auxGraphs_.pop_back();
+                        }
+                    }
+                } else if (btRaw.size() >= 5) {
+                    // Tier 0a: Sub-word Backtrack Rescue (prefix/mid/suffix)
+                    // e.g. learned "womne" -> "women" rescues "womnequ" -> "我们去".
+                    auto subRewrites =
+                        d->ime_->personalProfile().backtrackSubstringRewrites(
+                            btRaw, 2);
+                    if (!subRewrites.empty()) {
+                        PinyinFuzzyFlags btFlags = d->ime_->fuzzyFlags();
+                        btFlags =
+                            btFlags.unset(PinyinFuzzyFlag::SmartCorrection);
+                        btFlags =
+                            btFlags.unset(PinyinFuzzyFlag::SmartCorrectionSwap);
+                        btFlags = btFlags.unset(
+                            PinyinFuzzyFlag::SmartCorrectionInsert);
+                        btFlags =
+                            btFlags.unset(PinyinFuzzyFlag::SmartCorrectionOmit);
+                        btFlags = btFlags.unset(
+                            PinyinFuzzyFlag::SmartCorrectionOmitInitialAmbiguous);
+                        PinyinMatchState btMatchState(this);
+                        for (const auto &rw : subRewrites) {
+                            SegmentGraph btG = PinyinEncoder::parseUserPinyin(
+                                rw.rewrittenRaw, nullptr, btFlags);
+                            if (btG.size() != rw.rewrittenRaw.size()) {
+                                continue;
+                            }
+                            d->auxGraphs_.push_back({std::move(btG)});
+                            d->auxLattices_.emplace_back();
+                            auto &btGraph = d->auxGraphs_.back().graph;
+                            auto &btLattice = d->auxLattices_.back();
+                            d->overrideTapHints_ =
+                                std::span<const PinyinTapHint>{};
+                            btMatchState.clearPaths();
+                            d->ime_->decoder()->decode(
+                                btLattice, btGraph, /*nbest=*/2, state,
+                                effectiveMaxDistance, d->ime_->minPath(), 8, 8,
+                                &btMatchState);
+                            d->overrideTapHints_.reset();
+                            bool keptRw = false;
+                            for (size_t bk = 0, be = btLattice.sentenceSize();
+                                 bk < be; ++bk) {
+                                SentenceResult cand = btLattice.sentence(bk);
+                                if (!isFullSpan(&btGraph.start(),
+                                                btGraph.size(), cand)) {
+                                    continue;
+                                }
+                                if (cand.toString().find(rw.word) ==
+                                    std::string::npos) {
+                                    continue;
+                                }
+                                cand.adjustScore(-0.45F);
+                                d->auxFullSpanEnd_[cand.sentence().back()] =
+                                    fullEndSpan;
+                                d->candidates_.push_back(std::move(cand));
+                                keptRw = true;
+                            }
+                            if (!keptRw) {
+                                d->auxLattices_.pop_back();
+                                d->auxGraphs_.pop_back();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 0b: Proactive Zero-Shot Jianpin Synthesis — when typing 2..5
+        // lowercase initials that are NOT a complete single Mandarin syllable
+        // (so exact syllables like "ni", "wo", "wang" are NEVER hijacked),
+        // synthesize and boost durable full-pinyin HPYP phrases (e.g. "mtj" ->
+        // "明天见") even on the very first time the user tries Jianpin!
+        std::unordered_map<std::string, float> proactiveJianpinBonus;
+        if (allowPersonalRead && !d->sp_ &&
+            d->ime_->adaptiveCandidateLearning() && start == 0 &&
+            personalForUpdate.userTwin().enabled()) {
+            const std::string_view jpRaw(userInput());
+            bool allLower = (jpRaw.size() >= 2 && jpRaw.size() <= 5);
+            for (size_t k = 0; allLower && k < jpRaw.size(); ++k) {
+                allLower = (jpRaw[k] >= 'a' && jpRaw[k] <= 'z');
+            }
+            if (allLower) {
+                const auto &sylTrie = PinyinSyllableTrie::instance();
+                const int16_t tid = sylTrie.findNode(jpRaw);
+                const bool isExactCompleteSingleSyl =
+                    (tid >= 0 && sylTrie.node(tid).isTerminal);
+                // Also skip whenever raw input already parses cleanly as full
+                // complete syllables (e.g. "mama" -> ma'ma, "nihao" -> ni'hao),
+                // so proactive Jianpin has 0% chance of hijacking full pinyin!
+                bool hasCompleteFullPinyinParse = isExactCompleteSingleSyl;
+                if (!hasCompleteFullPinyinParse) {
+                    for (const auto &ec : d->candidates_) {
+                        if (hasCorrection(ec) ||
+                            !isFullSpan(bos, fullEndSpan, ec,
+                                        d->effectiveCandidateEnd(ec))) {
+                            continue;
+                        }
+                        bool allComplete = !ec.sentence().empty();
+                        for (const auto *n : ec.sentence()) {
+                            if (d->ime_->model()->isNodeUnknown(*n)) {
+                                allComplete = false;
+                                break;
+                            }
+                            const auto &path = n->path();
+                            for (size_t pk = 0; pk + 1 < path.size(); ++pk) {
+                                const size_t sf = path[pk]->index();
+                                const size_t st = path[pk + 1]->index();
+                                if (sf >= st || st > graph.size()) {
+                                    allComplete = false;
+                                    break;
+                                }
+                                const auto seg = graph.segment(sf, st);
+                                const int16_t sid = sylTrie.findNode(seg);
+                                if (sid < 0 || !sylTrie.node(sid).isTerminal) {
+                                    allComplete = false;
+                                    break;
+                                }
+                            }
+                            if (!allComplete) {
+                                break;
+                            }
+                        }
+                        if (allComplete) {
+                            hasCompleteFullPinyinParse = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasCompleteFullPinyinParse) {
+                    auto jpMatches =
+                        personalForUpdate.userTwin().proactiveJianpinMatches(
+                            jpRaw, 2);
+                    if (!jpMatches.empty()) {
+                        PinyinFuzzyFlags jpFlags = d->ime_->fuzzyFlags();
+                        jpFlags =
+                            jpFlags.unset(PinyinFuzzyFlag::SmartCorrection);
+                        jpFlags =
+                            jpFlags.unset(PinyinFuzzyFlag::SmartCorrectionSwap);
+                        jpFlags = jpFlags.unset(
+                            PinyinFuzzyFlag::SmartCorrectionInsert);
+                        jpFlags =
+                            jpFlags.unset(PinyinFuzzyFlag::SmartCorrectionOmit);
+                        jpFlags = jpFlags.unset(
+                            PinyinFuzzyFlag::SmartCorrectionOmitInitialAmbiguous);
+                        PinyinMatchState jpMatchState(this);
+                        for (const auto &jp : jpMatches) {
+                            const float bonus = std::clamp(
+                                0.65F + jp.score * 0.45F, 0.65F, 1.85F);
+                            proactiveJianpinBonus[jp.word] = bonus;
+                            bool alreadyPresent = false;
+                            for (const auto &ec : d->candidates_) {
+                                if (ec.toString() == jp.word &&
+                                    isFullSpan(bos, fullEndSpan, ec,
+                                               d->effectiveCandidateEnd(ec))) {
+                                    alreadyPresent = true;
+                                    break;
+                                }
+                            }
+                            if (alreadyPresent) {
+                                continue;
+                            }
+                            std::string strippedPy;
+                            strippedPy.reserve(jp.pinyin.size());
+                            for (char ch : jp.pinyin) {
+                                if (ch >= 'a' && ch <= 'z') {
+                                    strippedPy.push_back(ch);
+                                } else if (ch >= 'A' && ch <= 'Z') {
+                                    strippedPy.push_back(
+                                        static_cast<char>(ch - 'A' + 'a'));
+                                }
+                            }
+                            if (strippedPy.size() < 2) {
+                                continue;
+                            }
+                            SegmentGraph jpG = PinyinEncoder::parseUserPinyin(
+                                strippedPy, nullptr, jpFlags);
+                            if (jpG.size() != strippedPy.size()) {
+                                continue;
+                            }
+                            d->auxGraphs_.push_back({std::move(jpG)});
+                            d->auxLattices_.emplace_back();
+                            auto &jpGraph = d->auxGraphs_.back().graph;
+                            auto &jpLattice = d->auxLattices_.back();
+                            d->overrideTapHints_ =
+                                std::span<const PinyinTapHint>{};
+                            jpMatchState.clearPaths();
+                            d->ime_->decoder()->decode(
+                                jpLattice, jpGraph, /*nbest=*/3, state,
+                                effectiveMaxDistance, d->ime_->minPath(), 8, 8,
+                                &jpMatchState);
+                            d->overrideTapHints_.reset();
+                            bool keptJp = false;
+                            for (size_t jk = 0, je = jpLattice.sentenceSize();
+                                 jk < je; ++jk) {
+                                SentenceResult cand = jpLattice.sentence(jk);
+                                if (!isFullSpan(&jpGraph.start(),
+                                                jpGraph.size(), cand) ||
+                                    cand.toString() != jp.word) {
+                                    continue;
+                                }
+                                const auto *lastNode = cand.sentence().back();
+                                d->auxFullSpanEnd_[lastNode] = fullEndSpan;
+                                d->auxJianpinNodes_.insert(lastNode);
+                                d->candidates_.push_back(std::move(cand));
+                                keptJp = true;
+                                break;
+                            }
+                            if (!keptJp) {
+                                d->auxLattices_.pop_back();
+                                d->auxGraphs_.pop_back();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const bool useCandLearn =
+            allowPersonalRead && d->ime_->adaptiveCandidateLearning();
         const bool useBacktrackLearn =
-            d->ime_->adaptiveBackspaceLearning() && !d->sp_;
-        const auto &personal = d->ime_->personalProfile();
+            allowPersonalRead && d->ime_->adaptiveBackspaceLearning() && !d->sp_;
+        const auto &personal = personalForUpdate;
+
+        // Precompute distanceToEnd for every graph node in O(V) instead of
+        // walking nexts().front() repeatedly in O(N^2).
+        std::unordered_map<const SegmentGraphNode *, size_t> distToEndMap;
+        distToEndMap.reserve(graph.size() * 2 + 4);
+        for (const auto &endNode : graph.nodes(graph.size())) {
+            distToEndMap[&endNode] = 0;
+        }
+        for (size_t idx = graph.size(); idx-- > 0;) {
+            for (const auto &gNode : graph.nodes(idx)) {
+                size_t dist = 0;
+                auto nexts = gNode.nexts();
+                if (!nexts.empty()) {
+                    const auto &nxt = nexts.front();
+                    auto it = distToEndMap.find(&nxt);
+                    dist = (it != distToEndMap.end()) ? (it->second + 1)
+                                                      : graph.distanceToEnd(gNode);
+                }
+                distToEndMap[&gNode] = dist;
+            }
+        }
+        auto getDistToEnd = [&](const SegmentGraphNode &gNode) -> size_t {
+            auto it = distToEndMap.find(&gNode);
+            return it != distToEndMap.end() ? it->second
+                                            : graph.distanceToEnd(gNode);
+        };
 
         auto beginSize = d->candidates_.size();
         for (size_t i = graph.size(); i > 0; i--) {
@@ -860,7 +1911,7 @@ void PinyinContext::update() {
             // a dictionary word match.
             // Add all words that does not contain pinyin correction.
             for (const auto &graphNode : graph.nodes(i)) {
-                auto distance = graph.distanceToEnd(graphNode);
+                auto distance = getDistToEnd(graphNode);
                 auto adjust = static_cast<float>(distance) * distancePenalty;
                 for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
                     if (latticeNode.from() == bos &&
@@ -877,104 +1928,756 @@ void PinyinContext::update() {
                 }
             }
 
-            // Filter correction word based on score
-            for (const auto &graphNode : graph.nodes(i)) {
-                auto distance = graph.distanceToEnd(graphNode);
-                auto adjust = static_cast<float>(distance) * distancePenalty;
-                const auto spanRaw = graph.segment(0, i);
-                for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
-                    const auto &pyNode =
-                        static_cast<const PinyinLatticeNode &>(latticeNode);
-                    if (latticeNode.from() == bos && pyNode.isCorrection()) {
-                        const bool backtrackRescued =
-                            useBacktrackLearn && i == graph.size() &&
-                            personal.backtrackMatchStrength(
-                                spanRaw, latticeNode.word()) >= 0.4F;
-                        if (!hasExactWord || backtrackRescued ||
-                            (latticeNode.score() > min &&
-                             latticeNode.score() + d->ime_->maxDistance() >
-                                 max) ||
-                            pyNode.encodedPinyin().size() <= 2) {
+            // Filter correction word based on score and single-syllable cap.
+            // Never pollute a valid partial-span exact prefix (e.g. "fou" in
+            // "fouding" or "ni" in "nihc") with unrequested partial-span typos.
+            std::vector<SentenceResult> singleSylPlainCorr;
+            if (i == graph.size() || !hasExactWord) {
+                for (const auto &graphNode : graph.nodes(i)) {
+                    auto distance = getDistToEnd(graphNode);
+                    auto adjust = static_cast<float>(distance) * distancePenalty;
+                    const auto spanRaw = graph.segment(0, i);
+                    for (const auto &latticeNode :
+                         d->lattice_.nodes(&graphNode)) {
+                        const auto &pyNode =
+                            static_cast<const PinyinLatticeNode &>(latticeNode);
+                        if (latticeNode.from() == bos &&
+                            pyNode.isCorrection()) {
+                            const bool backtrackRescued =
+                                useBacktrackLearn && i == graph.size() &&
+                                personal.backtrackMatchStrength(
+                                    spanRaw, latticeNode.word()) >= 0.4F;
+                            const bool isSingleSyl =
+                                pyNode.encodedPinyin().size() == 2;
+                            bool candPrefRescued = false;
+                            if (useCandLearn && isSingleSyl) {
+                                // Only rescue single-syllable corrections via
+                                // raw-input preference (never global pinyin
+                                // frequency, which would let common words like
+                                // "的" hijack unrelated typos).
+                                candPrefRescued =
+                                    personal.rawPreferenceHits(
+                                        spanRaw, latticeNode.word()) >= 1.2F;
+                            }
+                            const bool passesScore =
+                                !hasExactWord || backtrackRescued ||
+                                candPrefRescued ||
+                                (latticeNode.score() > min &&
+                                 latticeNode.score() + effectiveMaxDistance >
+                                     max);
+                            if (!passesScore) {
+                                continue;
+                            }
+                            if (hasExactWord && isSingleSyl &&
+                                !backtrackRescued && !candPrefRescued) {
+                                singleSylPlainCorr.push_back(
+                                    latticeNode.toSentenceResult(adjust));
+                            } else {
+                                d->candidates_.push_back(
+                                    latticeNode.toSentenceResult(adjust));
+                            }
+                        }
+                    }
+                }
+            }
+            if (!singleSylPlainCorr.empty()) {
+                constexpr size_t kMaxSingleSyllableCorrectionPerSpan = 3;
+                if (singleSylPlainCorr.size() >
+                    kMaxSingleSyllableCorrectionPerSpan) {
+                    std::partial_sort(
+                        singleSylPlainCorr.begin(),
+                        singleSylPlainCorr.begin() +
+                            kMaxSingleSyllableCorrectionPerSpan,
+                        singleSylPlainCorr.end(), std::greater<>());
+                    singleSylPlainCorr.resize(
+                        kMaxSingleSyllableCorrectionPerSpan);
+                }
+                for (auto &cand : singleSylPlainCorr) {
+                    d->candidates_.push_back(std::move(cand));
+                }
+            }
+
+            // This part is the phrase that's constructable from lattice.
+            if (hasExactWord || i < graph.size()) {
+                for (const auto &graphNode : graph.nodes(i)) {
+                    auto distance = getDistToEnd(graphNode);
+                    auto adjust = static_cast<float>(distance) * distancePenalty;
+                    for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
+                        if (latticeNode.from() != bos &&
+                            latticeNode.score() > min &&
+                            latticeNode.score() + effectiveMaxDistance > max &&
+                            ((isSmartQwerty && i == graph.size()) ||
+                             !static_cast<const PinyinLatticeNode &>(latticeNode)
+                                  .anyCorrectionOnPath())) {
                             d->candidates_.push_back(
                                 latticeNode.toSentenceResult(adjust));
                         }
                     }
                 }
-            }
-
-            // This part is the phrase that's constructable from lattice.
-            for (const auto &graphNode : graph.nodes(i)) {
-                auto distance = graph.distanceToEnd(graphNode);
-                auto adjust = static_cast<float>(distance) * distancePenalty;
-                for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
-                    if (latticeNode.from() != bos &&
-                        latticeNode.score() > min &&
-                        latticeNode.score() + d->ime_->maxDistance() > max &&
-                        !static_cast<const PinyinLatticeNode &>(latticeNode)
-                             .anyCorrectionOnPath()) {
-                        d->candidates_.push_back(
-                            latticeNode.toSentenceResult(adjust));
+            } else {
+                // Full-span multi-word sentence with no single-node dictionary
+                // match (`min == FLT_MAX`): anchor on the best multi-node
+                // lattice path so post-lattice reranking receives up to 10
+                // viable full-span hypotheses instead of starving at 1..4 A*.
+                float maxMulti = -std::numeric_limits<float>::max();
+                std::vector<const LatticeNode *> multiNodes;
+                for (const auto &graphNode : graph.nodes(i)) {
+                    for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
+                        if (latticeNode.from() == bos) {
+                            continue;
+                        }
+                        if (!isSmartQwerty &&
+                            static_cast<const PinyinLatticeNode &>(latticeNode)
+                                .anyCorrectionOnPath()) {
+                            continue;
+                        }
+                        maxMulti = std::max(maxMulti, latticeNode.score());
+                        multiNodes.push_back(&latticeNode);
+                    }
+                }
+                if (!multiNodes.empty()) {
+                    std::vector<const LatticeNode *> eligible;
+                    eligible.reserve(multiNodes.size());
+                    for (const auto *ln : multiNodes) {
+                        if (ln->score() + effectiveMaxDistance > maxMulti) {
+                            eligible.push_back(ln);
+                        }
+                    }
+                    constexpr size_t kMaxFullSpanMultiNode = 10;
+                    if (eligible.size() > kMaxFullSpanMultiNode) {
+                        std::partial_sort(
+                            eligible.begin(),
+                            eligible.begin() + kMaxFullSpanMultiNode,
+                            eligible.end(),
+                            [](const LatticeNode *a, const LatticeNode *b) {
+                                return a->score() > b->score();
+                            });
+                        eligible.resize(kMaxFullSpanMultiNode);
+                    }
+                    for (const auto *ln : eligible) {
+                        d->candidates_.push_back(ln->toSentenceResult(0.0F));
                     }
                 }
             }
         }
-        if (useCorrLearn || useCandLearn || useBacktrackLearn) {
-            for (auto &cand : d->candidates_) {
-                float delta = 0.0F;
-                const auto rawSeg = candidateRawSegment(graph, cand);
+
+        const bool hasEphemeral =
+            useCandLearn && personal.ephemeralEntityCount() > 0;
+        const bool hasTwinSignal =
+            personal.userTwin().enabled() &&
+            (personal.userTwin().personaCount() > 0 ||
+             personal.userTwin().semanticVocabSize() > 0);
+        const bool hasAnyPersonalCand =
+            hasEphemeral || (useCandLearn && hasTwinSignal) ||
+            (useCandLearn && personal.candidatePrefCount() > 0) ||
+            (useCandLearn && !proactiveJianpinBonus.empty()) ||
+            (useBacktrackLearn && personal.backtrackCount() > 0);
+        const bool hasCtxPrefs =
+            useCandLearn && personal.hasEncodedContextualPrefs();
+        std::vector<float> candPersonalScores(d->candidates_.size(), 0.0F);
+        std::vector<float> candCtxScores(d->candidates_.size(), 0.0F);
+        if (hasAnyPersonalCand) {
+            for (size_t ci = 0; ci < d->candidates_.size(); ++ci) {
+                auto &cand = d->candidates_[ci];
+                if (cand.sentence().empty()) {
+                    continue;
+                }
+                const auto rawSeg = candidateRawSegment(
+                    graph, cand, d->effectiveCandidateEnd(cand));
+                const auto candText = cand.toString();
                 const auto fullPy = candidateFullPinyin(cand);
-                if (useCorrLearn && hasCorrection(cand)) {
-                    delta += personal.scoreCorrectionOps(
-                        extractSentenceOps(graph, cand));
-                }
+                const bool isSingleNode = (cand.sentence().size() == 1);
+                float alreadyAppliedLattice = 0.0F;
+                float alreadyAppliedCtxY = 0.0F;
+                float contextualScore = 0.0F;
+                float nodeTwinResidual = 0.0F;
                 if (useCandLearn) {
-                    delta += personal.scoreCandidate(rawSeg, fullPy,
-                                                     cand.toString());
+                    const auto &sent = cand.sentence();
+                    const bool checkNodeTwin =
+                        !isSingleNode && hasTwinSignal;
+                    const uint64_t twinNow =
+                        checkNodeTwin ? personal.twinContext().now : 0ULL;
+                    for (size_t ni = 0; ni < sent.size(); ++ni) {
+                        const auto &pn = sent[ni]->as<PinyinLatticeNode>();
+                        const float nodeLatBoost = pn.latticePersonalBoost();
+                        alreadyAppliedLattice += nodeLatBoost;
+                        if (hasCtxPrefs && !pn.encodedPinyin().empty()) {
+                            const std::string_view prevW =
+                                (ni == 0) ? std::string_view(leadingPrevWord)
+                                          : std::string_view(
+                                                sent[ni - 1]->word());
+                            if (!prevW.empty()) {
+                                const float ctxY =
+                                    personal.scoreNodeContextualEncoded(
+                                        prevW, pn.encodedPinyin(), pn.word());
+                                alreadyAppliedLattice += ctxY;
+                                alreadyAppliedCtxY += ctxY;
+                                const auto nodePy =
+                                    PinyinEncoder::decodeFullPinyin(
+                                        pn.encodedPinyin());
+                                contextualScore +=
+                                    personal.scoreContextualCandidate(
+                                        prevW, nodePy, pn.word());
+                            }
+                        }
+                        if (checkNodeTwin && !pn.word().empty() &&
+                            fcitx::utf8::length(pn.word()) >= 2) {
+                            const float fullTwin =
+                                personal.userTwin()
+                                    .scoreCandidateTwin(pn.word(), twinNow)
+                                    .total;
+                            if (fullTwin > 0.01F) {
+                                // Only add the portion not already baked into
+                                // `nodeLatBoost` (handles both the 0.85 lattice
+                                // factor and cached nodes created prior to a
+                                // context pulse).
+                                const float bakedTwin =
+                                    nodeLatBoost > 1e-4F
+                                        ? std::min(nodeLatBoost,
+                                                   fullTwin * 0.85F)
+                                        : 0.0F;
+                                nodeTwinResidual +=
+                                    std::max(0.0F, fullTwin - bakedTwin);
+                            }
+                        }
+                    }
+                    if (nodeTwinResidual > 0.0F) {
+                        nodeTwinResidual =
+                            1.45F * std::tanh(nodeTwinResidual / 1.45F);
+                    }
+                    if (hasCtxPrefs && !isSingleNode &&
+                        !leadingPrevWord.empty()) {
+                        contextualScore = std::max(
+                            contextualScore,
+                            personal.scoreContextualCandidate(
+                                leadingPrevWord, fullPy, candText));
+                    }
+                    contextualScore = std::clamp(contextualScore, 0.0F, 2.65F);
+                    candCtxScores[ci] = contextualScore;
                 }
-                if (useBacktrackLearn) {
-                    delta += personal.scoreBacktrackMatch(rawSeg, fullPy,
-                                                          cand.toString());
+                auto unified = personal.scoreUnifiedCandidate(
+                    rawSeg, fullPy, candText, useCandLearn, useBacktrackLearn,
+                    alreadyAppliedLattice, isSingleNode, contextualScore,
+                    alreadyAppliedCtxY, nodeTwinResidual,
+                    cand.sentence().size());
+                float extraJp = 0.0F;
+                if (!proactiveJianpinBonus.empty() &&
+                    isFullSpan(bos, fullEndSpan, cand,
+                               d->effectiveCandidateEnd(cand))) {
+                    if (auto jpIt = proactiveJianpinBonus.find(candText);
+                        jpIt != proactiveJianpinBonus.end()) {
+                        extraJp = jpIt->second;
+                    }
                 }
-                if (delta != 0.0F) {
-                    cand.adjustScore(delta);
+                candPersonalScores[ci] = unified.total + extraJp;
+                const float totalDelta = unified.postLatticeDelta + extraJp;
+                if (totalDelta != 0.0F) {
+                    cand.adjustScore(totalDelta);
                 }
-            }
-            if (beginSize > 1) {
-                std::stable_sort(d->candidates_.begin(),
-                                 d->candidates_.begin() + beginSize,
-                                 std::greater<>());
             }
         }
-        std::sort(d->candidates_.begin() + beginSize, d->candidates_.end(),
-                  std::greater<>());
+
+        const size_t fullEnd = graph.size();
+        auto isCandFullSpan = [d, bos, fullEnd](const SentenceResult &cand) {
+            return isFullSpan(bos, fullEnd, cand,
+                              d->effectiveCandidateEnd(cand));
+        };
+        {
+            WordNode eosNode("", d->ime_->model()->endSentence());
+            State eosOut;
+            for (size_t idx = beginSize; idx < d->candidates_.size(); ++idx) {
+                auto &cand = d->candidates_[idx];
+                if (isCandFullSpan(cand) && !cand.sentence().empty()) {
+                    const float eosScore = d->ime_->model()->score(
+                        cand.sentence().back()->state(), eosNode, eosOut);
+                    cand.adjustScore(eosScore);
+                }
+            }
+        }
+        struct RankedCandidate {
+            SentenceResult cand;
+            bool fromNBest = false;
+            float personalScore = 0.0F;
+            float ctxScore = 0.0F;
+            bool exact = false;
+        };
+        std::vector<RankedCandidate> ranked;
+        ranked.reserve(d->candidates_.size());
+        for (size_t idx = 0; idx < d->candidates_.size(); ++idx) {
+            ranked.push_back({std::move(d->candidates_[idx]), idx < beginSize,
+                              candPersonalScores[idx], candCtxScores[idx],
+                              false});
+        }
+        std::stable_sort(ranked.begin(), ranked.end(),
+                         [&isCandFullSpan](const RankedCandidate &a,
+                                           const RankedCandidate &b) {
+                             const bool aFull = isCandFullSpan(a.cand);
+                             const bool bFull = isCandFullSpan(b.cand);
+                             if (aFull != bFull) {
+                                 return aFull > bFull;
+                             }
+                             return a.cand > b.cand;
+                         });
+
+        auto hasStrongPersonalPref = [&](const SentenceResult &cand) {
+            if (cand.sentence().empty()) {
+                return false;
+            }
+            const auto rawSeg = candidateRawSegment(
+                graph, cand, d->effectiveCandidateEnd(cand));
+            const auto text = cand.toString();
+            if (useCandLearn && personal.scoreEphemeralEntity(text) >= 0.6F) {
+                return true;
+            }
+            if (useBacktrackLearn &&
+                personal.backtrackMatchStrength(rawSeg, text) >= 0.4F) {
+                return true;
+            }
+            if (useCandLearn &&
+                personal.rawPreferenceHits(rawSeg, text) >= 1.5F) {
+                return true;
+            }
+            return false;
+        };
+
+        auto isCandCorrection = [d](const SentenceResult &cand) {
+            return d->isCandidateCorrection(cand);
+        };
+        auto candAbsCorrCost = [d](const SentenceResult &cand) -> float {
+            const float c = std::abs(sentenceCorrCost(cand));
+            return d->isAuxBacktrackCandidate(cand) ? std::max(1.20F, c) : c;
+        };
+
+        bool hasExactFullSpan = false;
+        bool hasTrueExact = false;
+        bool hasSingleSylExact = false;
+        float bestExactFullScore = -std::numeric_limits<float>::max();
+        size_t bestExactNodeCount = 1;
+        const auto corrProfForRank = d->ime_->correctionProfile();
+        auto hasOnlyTrueExactSegs = [&](const SentenceResult &cand) -> bool {
+            if (d->isAuxBacktrackCandidate(cand)) {
+                return false;
+            }
+            for (const auto *n : cand.sentence()) {
+                const auto &path = n->path();
+                for (size_t pk = 0; pk + 1 < path.size(); ++pk) {
+                    const size_t segFrom = path[pk]->index();
+                    const size_t segTo = path[pk + 1]->index();
+                    if (segFrom > segTo || segTo > graph.size()) {
+                        return false;
+                    }
+                    auto seg = graph.segment(segFrom, segTo);
+                    if (seg == "'") {
+                        continue;
+                    }
+                    if (d->sp_) {
+                        if (seg.size() != 2) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (seg.size() <= 1 && seg != "a" && seg != "e" &&
+                        seg != "o") {
+                        return false;
+                    }
+                    if (corrProfForRank &&
+                        !corrProfForRank->isValidExactSyllable(seg)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        // Deduplicate BEFORE sequence/scene rerank, exact-protection & Top-5
+        // slot quota so raw trie order and N-best/lattice duplicates can never
+        // starve top-48 full-span homophones or distort Top-5 slot accounting.
+        {
+            std::unordered_set<CandidateDedupByPinyin,
+                               CandidateDedupByPinyinHash>
+                seenByPinyin;
+            std::unordered_set<CandidateDedupBySelectRange,
+                               CandidateDedupBySelectRangeHash>
+                seenByRange;
+            std::erase_if(
+                ranked,
+                [d, &seenByPinyin, &seenByRange,
+                 &isCandCorrection](const RankedCandidate &rc) {
+                    auto byPinyin = candidateDedupByPinyin(rc.cand);
+                    if (seenByPinyin.contains(byPinyin)) {
+                        return true;
+                    }
+                    auto byRange = candidateDedupBySelectRange(
+                        rc.cand, d->effectiveCandidateEnd(rc.cand));
+                    if (seenByRange.contains(byRange) &&
+                        isCandCorrection(rc.cand)) {
+                        return true;
+                    }
+                    seenByPinyin.insert(std::move(byPinyin));
+                    seenByRange.insert(std::move(byRange));
+                    return false;
+                });
+        }
+
+        auto fullEndIt = std::find_if(
+            ranked.begin(), ranked.end(), [&](const RankedCandidate &rc) {
+                return !isCandFullSpan(rc.cand);
+            });
+
+        // Batch sequence & dynamic scene rerank (AdaptiveOrder 2..6-gram +
+        // T-trigram backoff + 5-scene classifier + 128d semantic scene) on the
+        // TOP 48 deduplicated full-span composing candidates.
+        if (useCandLearn && personal.habits().options().enabled &&
+            personal.activeInputRole() != InputRole::SearchQuery &&
+            ranked.begin() != fullEndIt) {
+            std::vector<std::string> seqCtxWords;
+            seqCtxWords.reserve(d->contextWords_.size() + d->selected_.size());
+            for (const auto &cw : d->contextWords_) {
+                if (!cw.word().empty()) seqCtxWords.push_back(cw.word());
+            }
+            for (const auto &sw : selectedWords()) {
+                if (!sw.empty()) seqCtxWords.push_back(sw);
+            }
+            auto hctx = personal.habitContext();
+            std::string before;
+            if (!seqCtxWords.empty()) {
+                hctx.previous = seqCtxWords.back();
+                if (seqCtxWords.size() >= 2) {
+                    hctx.penultimate = seqCtxWords[seqCtxWords.size() - 2];
+                }
+                const size_t bStart =
+                    seqCtxWords.size() > 6 ? (seqCtxWords.size() - 6) : 0;
+                for (size_t k = bStart; k < seqCtxWords.size(); ++k) {
+                    before += seqCtxWords[k];
+                }
+            }
+            if (!before.empty() || personal.habits().options().scenes) {
+                constexpr size_t kMaxSeqBatch = 48;
+                const size_t fullCount = static_cast<size_t>(
+                    std::distance(ranked.begin(), fullEndIt));
+                const size_t bn = std::min(kMaxSeqBatch, fullCount);
+                std::vector<std::string> batchTexts;
+                std::vector<std::string> batchPinyins;
+                batchTexts.reserve(bn);
+                batchPinyins.reserve(bn);
+                for (size_t k = 0; k < bn; ++k) {
+                    batchTexts.push_back(ranked[k].cand.toString());
+                    batchPinyins.push_back(
+                        candidateFullPinyin(ranked[k].cand));
+                }
+                std::array<std::string_view, kMaxSeqBatch> wordViews{};
+                std::array<std::string_view, kMaxSeqBatch> pyViews{};
+                std::array<float, kMaxSeqBatch> seqBonuses{};
+                std::array<uint8_t, kMaxSeqBatch> seqOrders{};
+                for (size_t k = 0; k < bn; ++k) {
+                    wordViews[k] = batchTexts[k];
+                    pyViews[k] = batchPinyins[k];
+                }
+                personal.habits().scoreCandidatesBatch(
+                    hctx, before,
+                    std::span<const std::string_view>(wordViews.data(), bn),
+                    std::span<const std::string_view>(pyViews.data(), bn),
+                    std::span<float>(seqBonuses.data(), bn),
+                    std::span<uint8_t>(seqOrders.data(), bn));
+                // Also run Living v2 zero-Transformer-step composing homophone
+                // scoring (reuses cached KV-Cache + L3a + L1, ~0.02 ms) when ready!
+                std::array<float, kMaxSeqBatch> livingLifts{};
+                if (personal.habits().options().livingModel &&
+                    personal.living().isReady() && !seqCtxWords.empty()) {
+                    personal.living().scoreCandidatesBatch(
+                        personal.livingContext(), seqCtxWords,
+                        std::span<const std::string_view>(wordViews.data(), bn),
+                        std::span<float>(livingLifts.data(), bn));
+                }
+                const float wSeqCompose = personal.userTwin().rerankWeight(
+                    PinyinUserTwin::RerankMode::Compose,
+                    PinyinUserTwin::RerankChannel::Sequence);
+                const uint8_t activeScene =
+                    personal.habits().activeSceneId(hctx);
+                bool anyLifted = false;
+                for (size_t k = 0; k < bn; ++k) {
+                    float lift = seqBonuses[k] * wSeqCompose;
+                    if (lift > 0.01F) {
+                        if (seqOrders[k] == 2) {
+                            lift = std::max(0.0F, lift - ranked[k].ctxScore);
+                        } else if (seqOrders[k] >= 3) {
+                            const float order2Overlap =
+                                std::min(0.45F, ranked[k].ctxScore * 0.20F);
+                            lift = std::max(0.0F, lift - order2Overlap);
+                        }
+                    }
+                    if (activeScene > 0 && lift < 0.05F) {
+                        const float semScene =
+                            personal.userTwin().scoreSceneSemantic(
+                                activeScene, batchTexts[k], false);
+                        if (semScene > lift) {
+                            lift = semScene;
+                        }
+                    }
+                    // Blend Living v2 neural + L1 composing lift without
+                    // double-counting strong Habits sequence matches.
+                    if (livingLifts[k] > 0.02F) {
+                        const float liv = livingLifts[k] * wSeqCompose;
+                        lift = std::max(lift, liv) +
+                               0.25F * std::min(lift, liv);
+                    }
+                    if (lift > 0.01F) {
+                        ranked[k].cand.adjustScore(lift);
+                        ranked[k].personalScore += lift;
+                        anyLifted = true;
+                    }
+                }
+                if (anyLifted) {
+                    std::stable_sort(ranked.begin(), fullEndIt,
+                                     [](const RankedCandidate &a,
+                                        const RankedCandidate &b) {
+                                         return a.cand > b.cand;
+                                     });
+                }
+            }
+        }
+        for (auto it = ranked.begin(); it != fullEndIt; ++it) {
+            const auto &cand = it->cand;
+            if (isCandCorrection(cand) ||
+                std::ranges::any_of(cand.sentence(), [d](const LatticeNode *n) {
+                    return d->ime_->model()->isNodeUnknown(*n);
+                })) {
+                continue;
+            }
+            hasExactFullSpan = true;
+            const bool single = isFullSpanSingleSyllableExact(bos, fullEnd, cand);
+            if (single || hasOnlyTrueExactSegs(cand)) {
+                it->exact = true;
+                hasTrueExact = true;
+                hasSingleSylExact |= single;
+                if (cand.score() > bestExactFullScore) {
+                    bestExactFullScore = cand.score();
+                    bestExactNodeCount = cand.sentence().size();
+                }
+            }
+        }
+
+        if (hasTrueExact && ranked.begin() != fullEndIt) {
+            // Single-authority touch-uncertainty-calibrated exact protection
+            // and strict Top-5 candidate bar slot quota.
+            const float toleranceAdj = std::clamp(
+                d->ime_->exactCorrectionMargin() - 1.45F +
+                    personal.userTwin().exactProtectMarginDelta(),
+                -0.45F, 0.45F);
+            const auto curTapHints = d->activeTapHintsSub(start);
+            const bool hasTouchSpatialHints =
+                curTapHints.size() == graph.size() &&
+                std::ranges::any_of(curTapHints, [](const PinyinTapHint &h) {
+                    return h.hasNormPos || h.hasSpatial;
+                });
+            auto requiredCorrMargin = [hasSingleSylExact, bestExactNodeCount,
+                                       hasTouchSpatialHints, toleranceAdj](
+                                          float absCorr,
+                                          size_t candNodeCount) -> float {
+                // When the exact reading is a fragmented multi-node
+                // concatenation (e.g. "我司+你", "我+么", "水平+那么") while
+                // the correction is a single cohesive dictionary word ("我爱你",
+                // "我们", "什么") that already paid its full acoustic/omission
+                // penalty, only require a light tie-break margin.
+                if (!hasSingleSylExact && bestExactNodeCount >= 2 &&
+                    candNodeCount == 1) {
+                    return std::clamp(0.05F + 0.30F * toleranceAdj, 0.02F,
+                                      0.35F);
+                }
+                float base = 0.0F;
+                if (absCorr <= 0.70F) {
+                    base = 0.12F;
+                } else if (absCorr <= 1.85F) {
+                    const float t = (absCorr - 0.70F) / 1.15F;
+                    base = 0.12F + t * (1.05F - 0.12F);
+                } else {
+                    const float t = std::min(1.0F, (absCorr - 1.85F) / 0.65F);
+                    base = 1.05F + t * 0.15F;
+                }
+                if (!hasTouchSpatialHints && absCorr >= 1.50F) {
+                    // Non-touch / physical keyboard input has no border-tap
+                    // ambiguity; keep stronger protection for cohesive exact
+                    // words (e.g. "主导"), slightly lighter for fragmented
+                    // multi-node exact sequences (e.g. "我司+你").
+                    base = std::max(base,
+                                    bestExactNodeCount == 1 ? 1.55F : 1.20F);
+                }
+                if (hasSingleSylExact) {
+                    base += 0.65F;
+                }
+                return std::clamp(base + toleranceAdj, 0.05F, 2.20F);
+            };
+
+            auto bestCorrIt = std::find_if(
+                ranked.begin(), fullEndIt, [&](const RankedCandidate &rc) {
+                    return isCandCorrection(rc.cand);
+                });
+            if (bestCorrIt != fullEndIt) {
+                d->effectiveExactProtectMargin_ = requiredCorrMargin(
+                    candAbsCorrCost(bestCorrIt->cand),
+                    bestCorrIt->cand.sentence().size());
+            } else {
+                d->effectiveExactProtectMargin_ =
+                    requiredCorrMargin(2.20F, 2);
+            }
+
+            // Step 1: Decide Top-1 with continuous spatial-uncertainty margin.
+            bool corrWonTop1 = false;
+            if (isCandCorrection(ranked[0].cand)) {
+                const float absCorr = candAbsCorrCost(ranked[0].cand);
+                const float reqMargin =
+                    requiredCorrMargin(absCorr, ranked[0].cand.sentence().size());
+                const bool strongWin =
+                    (ranked[0].cand.score() - bestExactFullScore >= reqMargin) ||
+                    hasStrongPersonalPref(ranked[0].cand);
+                if (strongWin) {
+                    corrWonTop1 = true;
+                    d->effectiveExactProtectMargin_ = reqMargin;
+                } else {
+                    auto firstExact = std::find_if(
+                        std::next(ranked.begin()), fullEndIt,
+                        [](const RankedCandidate &rc) { return rc.exact; });
+                    if (firstExact != fullEndIt) {
+                        std::rotate(ranked.begin(), firstExact,
+                                    std::next(firstExact));
+                    }
+                }
+            }
+
+            // Step 2: Strict Top-5 Candidate Bar Slot Quota.
+            // - Correction won Top-1 -> exact leader guaranteed at Top-2, and
+            //   no 2nd correction allowed to flood Top-5.
+            // - Exact won Top-1 -> single-syllable guarantees Top-3 all exact;
+            //   multi-syllable allows at most 1 genuinely competitive
+            //   correction in Top-5, rotating weak centered typos past slot 4.
+            const size_t fullCount =
+                static_cast<size_t>(std::distance(ranked.begin(), fullEndIt));
+            const size_t topBarLimit = std::min<size_t>(5, fullCount);
+            size_t corrInTopBar = corrWonTop1 ? 1 : 0;
+            for (size_t pos = 1; pos < topBarLimit; ++pos) {
+                auto it = ranked.begin() + static_cast<ptrdiff_t>(pos);
+                if (!isCandCorrection(it->cand)) {
+                    continue;
+                }
+                const bool strongPers = hasStrongPersonalPref(it->cand);
+                const float absCorr = candAbsCorrCost(it->cand);
+                const bool mustBeExact =
+                    (corrWonTop1 && pos == 1) ||
+                    (!corrWonTop1 && hasSingleSylExact && pos < 3);
+                const bool competitiveForTop5 =
+                    strongPers || absCorr <= 1.75F ||
+                    (it->cand.score() >= bestExactFullScore - 1.35F);
+                const bool beatsExactLeader =
+                    it->cand.score() > bestExactFullScore;
+                const bool allowHere =
+                    !mustBeExact &&
+                    ((corrInTopBar < 1 && competitiveForTop5) ||
+                     (corrInTopBar < 2 && beatsExactLeader && pos < 3) ||
+                     strongPers);
+                if (allowHere) {
+                    corrInTopBar++;
+                    continue;
+                }
+                auto nextExact = std::find_if(
+                    std::next(it), fullEndIt,
+                    [](const RankedCandidate &rc) { return rc.exact; });
+                if (nextExact == fullEndIt) {
+                    // No more exact full-span words left: if this excess
+                    // correction lost to exact, yield its Top-5 slot to an
+                    // exact prefix candidate so Top-3 never gets flooded by
+                    // 2+ losing guesses (e.g. huanjin(以旧), fouding, Shuangpin).
+                    if (it->cand.score() < bestExactFullScore - 0.75F ||
+                        absCorr >= 2.0F) {
+                        auto nextExactPrefix = std::find_if(
+                            fullEndIt, ranked.end(),
+                            [&](const RankedCandidate &rc) {
+                                return !isCandCorrection(rc.cand);
+                            });
+                        if (nextExactPrefix != ranked.end()) {
+                            std::rotate(it, nextExactPrefix,
+                                        std::next(nextExactPrefix));
+                            ++fullEndIt;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                std::rotate(it, nextExact, std::next(nextExact));
+            }
+        } else {
+            d->effectiveExactProtectMargin_ = d->ime_->exactCorrectionMargin();
+        }
+
+        d->candidates_.clear();
+        std::vector<bool> candFromNBest;
+        std::vector<float> rankedPersonalScores;
+        candFromNBest.reserve(ranked.size());
+        rankedPersonalScores.reserve(ranked.size());
+        for (auto &rc : ranked) {
+            d->candidates_.push_back(std::move(rc.cand));
+            candFromNBest.push_back(rc.fromNBest);
+            rankedPersonalScores.push_back(rc.personalScore);
+        }
+
         {
             size_t index = 0;
-            size_t count = 0;
+            size_t exactWordCount = 0;
+            size_t corrWordCount = 0;
+            size_t totalCorrCount = 0;
             const auto limit = d->ime_->wordCandidateLimit();
+            const size_t corrBudget =
+                (limit > 0 && hasExactFullSpan)
+                    ? std::max<size_t>(1, std::min<size_t>(3, limit / 4))
+                    : limit;
+            const size_t totalCorrCap =
+                hasTrueExact ? (limit > 0 ? std::max<size_t>(2, corrBudget) : 4)
+                             : std::numeric_limits<size_t>::max();
             std::unordered_set<CandidateDedupByPinyin,
                                CandidateDedupByPinyinHash>
                 duplicateByPinyin;
             std::unordered_set<CandidateDedupBySelectRange,
                                CandidateDedupBySelectRangeHash>
                 duplicateByRange;
+            size_t protectedRecallCount = 0;
+            constexpr size_t kProtectedRecallQuota = 4;
             auto &candidatesSet = d->candidatesSet_;
             candidatesSet.clear();
+            std::vector<float> keptPersonalScores;
+            keptPersonalScores.reserve(rankedPersonalScores.size());
             std::erase_if(
                 d->candidates_,
-                [&candidatesSet, &duplicateByPinyin, &duplicateByRange, &index,
-                 &count, beginSize, limit](const SentenceResult &candidate) {
-                    bool beforeBeginSize = index++ < beginSize;
+                [d, &candidatesSet, &duplicateByPinyin, &duplicateByRange,
+                 &index, &exactWordCount, &corrWordCount, &totalCorrCount,
+                 &protectedRecallCount, &candFromNBest, &rankedPersonalScores,
+                 &keptPersonalScores, &isCandCorrection,
+                 &hasStrongPersonalPref, limit, corrBudget,
+                 totalCorrCap](const SentenceResult &candidate) {
+                    const size_t curIdx = index++;
+                    const bool fromNBest = candFromNBest[curIdx];
                     auto byPinyin = candidateDedupByPinyin(candidate);
                     if (duplicateByPinyin.contains(byPinyin)) {
                         return true;
                     }
-                    auto byRange = candidateDedupBySelectRange(candidate);
-                    if (duplicateByRange.contains(byRange) &&
-                        hasCorrection(candidate)) {
+                    auto byRange = candidateDedupBySelectRange(
+                        candidate, d->effectiveCandidateEnd(candidate));
+                    const bool isCorr = isCandCorrection(candidate);
+                    if (duplicateByRange.contains(byRange) && isCorr) {
                         return true;
                     }
+                    const bool strongPers =
+                        isCorr ? hasStrongPersonalPref(candidate) : false;
 
-                    if (!beforeBeginSize && limit) {
+                    // Global correction cap across BOTH n-best and single-syl
+                    // candidates whenever a true exact reading exists.
+                    if (isCorr && totalCorrCount >= totalCorrCap) {
+                        if (strongPers &&
+                            protectedRecallCount < kProtectedRecallQuota) {
+                            protectedRecallCount++;
+                        } else {
+                            return true;
+                        }
+                    }
+
+                    if (!fromNBest && limit) {
                         const bool isSinglePinyinWord =
                             candidate.sentence().size() == 1 &&
                             candidate.sentence()
@@ -983,81 +2686,45 @@ void PinyinContext::update() {
                                     .encodedPinyin()
                                     .size() == 2;
                         if (!isSinglePinyinWord) {
-                            if (count >= limit) {
-                                return true;
+                            const bool sp =
+                                isCorr ? strongPers
+                                       : hasStrongPersonalPref(candidate);
+                            if (exactWordCount + corrWordCount >= limit) {
+                                if (sp &&
+                                    protectedRecallCount <
+                                        kProtectedRecallQuota) {
+                                    protectedRecallCount++;
+                                } else {
+                                    return true;
+                                }
+                            } else if (isCorr) {
+                                if (corrWordCount >= corrBudget) {
+                                    if (sp &&
+                                        protectedRecallCount <
+                                            kProtectedRecallQuota) {
+                                        protectedRecallCount++;
+                                    } else {
+                                        return true;
+                                    }
+                                } else {
+                                    corrWordCount++;
+                                }
+                            } else {
+                                exactWordCount++;
                             }
-                            count++;
                         }
                     }
 
+                    if (isCorr) {
+                        totalCorrCount++;
+                    }
                     candidatesSet.insert(byPinyin.text_);
                     duplicateByPinyin.insert(std::move(byPinyin));
                     duplicateByRange.insert(std::move(byRange));
+                    keptPersonalScores.push_back(rankedPersonalScores[curIdx]);
                     return false;
                 });
-
-            // Protect exact full-span single-syllable inputs from being
-            // hijacked at Top-1 by higher-frequency correction neighbors.
-            const size_t fullEnd = graph.size();
-            if (!d->candidates_.empty() &&
-                hasCorrection(d->candidates_.front())) {
-                size_t promoted = 0;
-                constexpr size_t kMaxPromotedExact = 3;
-                for (size_t idx = 0;
-                     idx < d->candidates_.size() &&
-                     promoted < kMaxPromotedExact;
-                     ++idx) {
-                    if (isFullSpanSingleSyllableExact(bos, fullEnd,
-                                                      d->candidates_[idx])) {
-                        std::rotate(d->candidates_.begin() + promoted,
-                                    d->candidates_.begin() + idx,
-                                    d->candidates_.begin() + idx + 1);
-                        ++promoted;
-                    }
-                }
-            }
-
-            // Promote full-span candidates that the user explicitly preferred
-            // or corrected via backspacing for this exact raw input.
-            if ((useCandLearn || useBacktrackLearn) &&
-                d->candidates_.size() > 1 && fullEnd > 0) {
-                const auto fullRaw = graph.segment(0, fullEnd);
-                const bool topIsProtectedExact =
-                    isFullSpanSingleSyllableExact(bos, fullEnd,
-                                                  d->candidates_.front());
-                size_t bestIdx = 0;
-                float bestHits = 1.15F;
-                for (size_t idx = 0; idx < d->candidates_.size(); ++idx) {
-                    const auto &cand = d->candidates_[idx];
-                    if (cand.sentence().empty() ||
-                        cand.sentence().front()->from() != bos ||
-                        cand.sentence().back()->to()->index() != fullEnd) {
-                        continue;
-                    }
-                    if (topIsProtectedExact &&
-                        !isFullSpanSingleSyllableExact(bos, fullEnd, cand)) {
-                        continue;
-                    }
-                    float hits = 0.0F;
-                    if (useCandLearn) {
-                        hits = std::max(hits, personal.rawPreferenceHits(
-                                                  fullRaw, cand.toString()));
-                    }
-                    if (useBacktrackLearn) {
-                        hits = std::max(hits, personal.backtrackMatchStrength(
-                                                  fullRaw, cand.toString()));
-                    }
-                    if (hits > bestHits) {
-                        bestHits = hits;
-                        bestIdx = idx;
-                    }
-                }
-                if (bestIdx > 0) {
-                    std::rotate(d->candidates_.begin(),
-                                d->candidates_.begin() + bestIdx,
-                                d->candidates_.begin() + bestIdx + 1);
-                }
-            }
+            d->cachedCandidatePersonalScores_ = std::move(keptPersonalScores);
         }
 
         d->candidatesToCursorNeedUpdate_ = true;
@@ -1127,123 +2794,192 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
     auto resultSize = ss.size();
 
     if (!d->candidates_.empty()) {
-        bool first = true;
-        for (const auto &node : d->candidates_[0].sentence()) {
-            for (auto iter = node->path().begin(),
-                      end = std::prev(node->path().end());
-                 iter < end; iter++) {
-                if (!first) {
-                    ss += " ";
-                    resultSize += 1;
-                } else {
-                    first = false;
+        const auto &topCand = d->candidates_[0];
+        const bool isRemappedAux =
+            !topCand.sentence().empty() &&
+            d->auxFullSpanEnd_.contains(topCand.sentence().back());
+        const bool isAuxCand = std::ranges::any_of(
+            topCand.sentence(),
+            [d](const LatticeNode *n) { return d->auxCorrOps_.contains(n); });
+        const bool isAuxSwap =
+            isAuxCand &&
+            std::ranges::any_of(topCand.sentence(), [d](const LatticeNode *n) {
+                auto it = d->auxCorrOps_.find(n);
+                return it != d->auxCorrOps_.end() &&
+                       it->second.type == PinyinCorrectionOpType::Swap;
+            });
+        const bool hasStructuralOp = std::ranges::any_of(
+            topCand.sentence(), [](const LatticeNode *n) {
+                for (const auto &op :
+                     n->as<PinyinLatticeNode>().correctionOps()) {
+                    if (op.type == PinyinCorrectionOpType::Insert ||
+                        op.type == PinyinCorrectionOpType::Swap) {
+                        return true;
+                    }
                 }
-                auto from = (*iter)->index();
-                auto to = (*std::next(iter))->index();
-                size_t cursorInPinyin = c - from - len;
-                const size_t startPivot = resultSize;
-                auto pinyin = d->segs_.segment(from, to);
-                MatchedPinyinSyllables syls;
-                if (mode == PinyinPreeditMode::Pinyin) {
-                    // The reason that we don't use fuzzy flag from option is
-                    // that we'd like to keep the preedit as is. Otherwise,
-                    // "qign" would be displayed as "qing", which would be
-                    // confusing to user about what is actually being typed.
-                    syls = useShuangpin()
-                               ? PinyinEncoder::shuangpinToSyllables(
-                                     pinyin, *ime()->shuangpinProfile(),
-                                     PinyinFuzzyFlag::None)
-                               : PinyinEncoder::stringToSyllables(
-                                     pinyin, PinyinFuzzyFlag::None);
-                }
-                std::string actualPinyin;
-                if (!syls.empty() && !syls.front().second.empty()) {
-                    std::string_view candidatePinyin =
-                        node->as<PinyinLatticeNode>().encodedPinyin();
-                    auto nthPinyin = std::distance(node->path().begin(), iter);
-                    PinyinInitial bestInitial = syls[0].first;
-                    PinyinFinal bestFinal = syls[0].second[0].first;
+                return false;
+            });
+        if (isRemappedAux || isAuxSwap || hasStructuralOp) {
+            // Never replace, split, or rewrite the user's original typed pinyin
+            // (e.g. "niqhao" -> "niq hao" or "nhiao" -> "nh iao") when a
+            // structural deletion/swap candidate leads; preserve raw bytes & cursor.
+            const auto raw = d->segs_.data();
+            const size_t relCursor = std::min(c - len, raw.size());
+            actualCursor = resultSize + relCursor;
+            ss.append(raw.data(), raw.size());
+            resultSize += raw.size();
+        } else {
+            bool first = true;
+            size_t coveredEnd = 0;
+            for (const auto &node : topCand.sentence()) {
+                const bool nodeIsCorrected =
+                    isAuxCand || node->as<PinyinLatticeNode>().isCorrection();
+                for (auto iter = node->path().begin(),
+                          end = std::prev(node->path().end());
+                     iter < end; iter++) {
+                    auto from = (*iter)->index();
+                    auto to = (*std::next(iter))->index();
+                    if (to > d->segs_.size() || from > to) {
+                        continue;
+                    }
+                    if (!first) {
+                        ss += " ";
+                        resultSize += 1;
+                    } else {
+                        first = false;
+                    }
+                    coveredEnd = std::max(coveredEnd, to);
+                    size_t cursorInPinyin = c - from - len;
+                    const size_t startPivot = resultSize;
+                    auto pinyin = d->segs_.segment(from, to);
+                    MatchedPinyinSyllables syls;
+                    if (mode == PinyinPreeditMode::Pinyin &&
+                        (useShuangpin() || !nodeIsCorrected)) {
+                        // The reason that we don't use fuzzy flag from option is
+                        // that we'd like to keep the preedit as is. Otherwise,
+                        // "qign" would be displayed as "qing", which would be
+                        // confusing to user about what is actually being typed.
+                        syls = useShuangpin()
+                                   ? PinyinEncoder::shuangpinToSyllables(
+                                         pinyin, *ime()->shuangpinProfile(),
+                                         PinyinFuzzyFlag::None)
+                                   : PinyinEncoder::stringToSyllables(
+                                         pinyin, PinyinFuzzyFlag::None);
+                    }
+                    std::string actualPinyin;
+                    if (!syls.empty() && !syls.front().second.empty()) {
+                        std::string_view candidatePinyin =
+                            node->as<PinyinLatticeNode>().encodedPinyin();
+                        auto nthPinyin =
+                            std::distance(node->path().begin(), iter);
+                        PinyinInitial bestInitial = syls[0].first;
+                        PinyinFinal bestFinal = syls[0].second[0].first;
 
-                    // Try to match the candidate syllables from all possible
-                    // none-fuzzy possible syls.
-                    if (static_cast<size_t>((nthPinyin * 2) + 2) <=
-                        candidatePinyin.size()) {
-                        auto candidateInitial = static_cast<PinyinInitial>(
-                            candidatePinyin[nthPinyin * 2]);
-                        auto candidateFinal = static_cast<PinyinFinal>(
-                            candidatePinyin[(nthPinyin * 2) + 1]);
+                        // Try to match the candidate syllables from all possible
+                        // none-fuzzy possible syls.
+                        if (static_cast<size_t>((nthPinyin * 2) + 2) <=
+                            candidatePinyin.size()) {
+                            auto candidateInitial = static_cast<PinyinInitial>(
+                                candidatePinyin[nthPinyin * 2]);
+                            auto candidateFinal = static_cast<PinyinFinal>(
+                                candidatePinyin[(nthPinyin * 2) + 1]);
 
-                        bool found = false;
-                        for (const auto &initial : syls) {
-                            for (const auto &[final, fuzzy] : initial.second) {
-                                if (fuzzy) {
-                                    continue;
-                                }
-                                if (candidateInitial == initial.first &&
-                                    (final == PinyinFinal::Invalid ||
-                                     candidateFinal == final)) {
-                                    bestInitial = initial.first;
-                                    if (final != PinyinFinal::Invalid) {
-                                        bestFinal = final;
+                            bool found = false;
+                            for (const auto &initial : syls) {
+                                for (const auto &[final, fuzzy] :
+                                     initial.second) {
+                                    if (fuzzy) {
+                                        continue;
                                     }
-                                    found = true;
+                                    if (candidateInitial == initial.first &&
+                                        (final == PinyinFinal::Invalid ||
+                                         candidateFinal == final)) {
+                                        bestInitial = initial.first;
+                                        if (final != PinyinFinal::Invalid) {
+                                            bestFinal = final;
+                                        }
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if (found) {
                                     break;
                                 }
                             }
-                            if (found) {
-                                break;
-                            }
                         }
-                    }
 
-                    actualPinyin = PinyinEncoder::initialFinalToPinyinString(
-                        bestInitial, bestFinal);
-                    if (!useShuangpin()) {
-                        matchPinyinCase(pinyin, actualPinyin);
-                    }
-                }
-                if (!actualPinyin.empty()) {
-                    if (c > from + len && c <= to + len) {
-                        if (useShuangpin()) {
-                            switch (cursorInPinyin) {
-                            case 0:
-                                break;
-                            case 1:
-                                if (pinyin.size() == 2 &&
-                                    syls[0].first == PinyinInitial::Zero) {
-                                    actualPinyin = fcitx::stringutils::concat(
-                                        "_", actualPinyin);
-                                }
-                                // Zero case, we just append one.
-                                if (syls[0].first != PinyinInitial::Zero) {
-                                    cursorInPinyin =
-                                        PinyinEncoder::initialToString(
-                                            syls[0].first)
-                                            .size();
-                                }
-                                break;
-                            default:
-                                cursorInPinyin = actualPinyin.size();
-                                break;
-                            }
-                        } else {
-                            cursorInPinyin =
-                                std::min(actualPinyin.size(), cursorInPinyin);
-                            cursorInPinyin = fcitx::utf8::ncharByteLength(
-                                actualPinyin.begin(), cursorInPinyin);
+                        actualPinyin =
+                            PinyinEncoder::initialFinalToPinyinString(
+                                bestInitial, bestFinal);
+                        if (!useShuangpin()) {
+                            matchPinyinCase(pinyin, actualPinyin);
                         }
                     }
-                    ss.append(actualPinyin);
-                    resultSize += actualPinyin.size();
-                } else {
-                    ss.append(pinyin.data(), pinyin.size());
-                    resultSize += pinyin.size();
+                    if (!actualPinyin.empty()) {
+                        if (c > from + len && c <= to + len) {
+                            if (useShuangpin()) {
+                                switch (cursorInPinyin) {
+                                case 0:
+                                    break;
+                                case 1:
+                                    if (pinyin.size() == 2 &&
+                                        syls[0].first == PinyinInitial::Zero) {
+                                        actualPinyin =
+                                            fcitx::stringutils::concat(
+                                                "_", actualPinyin);
+                                    }
+                                    // Zero case, we just append one.
+                                    if (syls[0].first != PinyinInitial::Zero) {
+                                        cursorInPinyin =
+                                            PinyinEncoder::initialToString(
+                                                syls[0].first)
+                                                .size();
+                                    }
+                                    break;
+                                default:
+                                    cursorInPinyin = actualPinyin.size();
+                                    break;
+                                }
+                            } else {
+                                cursorInPinyin = std::min(actualPinyin.size(),
+                                                          cursorInPinyin);
+                                cursorInPinyin = fcitx::utf8::ncharByteLength(
+                                    actualPinyin.begin(), cursorInPinyin);
+                            }
+                        }
+                        ss.append(actualPinyin);
+                        resultSize += actualPinyin.size();
+                    } else {
+                        ss.append(pinyin.data(), pinyin.size());
+                        resultSize += pinyin.size();
+                    }
+                    if (c > from + len && c <= to + len) {
+                        actualCursor = startPivot + cursorInPinyin;
+                    }
                 }
-                if (c > from + len && c <= to + len) {
-                    actualCursor = startPivot + cursorInPinyin;
+            }
+            if (coveredEnd < d->segs_.size()) {
+                if (!first) {
+                    ss += " ";
+                    resultSize += 1;
+                }
+                const auto tail = d->segs_.data().substr(coveredEnd);
+                const size_t startPivot = resultSize;
+                ss.append(tail.data(), tail.size());
+                resultSize += tail.size();
+                if (c > coveredEnd + len) {
+                    const size_t rel =
+                        std::min(c - coveredEnd - len, tail.size());
+                    actualCursor = startPivot + rel;
                 }
             }
         }
+    } else if (!d->segs_.data().empty()) {
+        const auto raw = d->segs_.data();
+        const size_t relCursor = std::min(c - len, raw.size());
+        actualCursor = resultSize + relCursor;
+        ss.append(raw.data(), raw.size());
+        resultSize += raw.size();
     }
     if (c == size()) {
         actualCursor = resultSize;
@@ -1317,32 +3053,325 @@ PinyinContext::candidateFullPinyin(const SentenceResult &candidate) const {
 
 void PinyinContext::learn() {
     FCITX_D();
+    d->lastLearnRecord_ = {};
     if (!selected()) {
         return;
     }
 
-    if (!d->pendingObs_.empty()) {
-        const bool learnCorr =
-            d->ime_->adaptiveCorrectionLearning() && !d->sp_;
-        const bool learnCand = d->ime_->adaptiveCandidateLearning();
-        auto &personal = d->ime_->personalProfile();
-        for (const auto &obs : d->pendingObs_) {
-            if (learnCorr) {
-                personal.recordCorrection(obs.confirmedOps, obs.rejectedOps);
+    auto &personal = d->ime_->personalProfile();
+    const bool hasBacktrackCandidate =
+        d->ime_->adaptiveBackspaceLearning() && !d->sp_ &&
+        !d->backtrackPeakRaw_.empty() &&
+        d->backtrackStartOffset_ < userInput().size();
+    if (!d->pendingObs_.empty() || hasBacktrackCandidate) {
+        personal.beginCommitTick();
+    }
+
+    PinyinContext::LastLearnRecord learnRecord;
+    learnRecord.rawInput = userInput();
+    learnRecord.targetPinyin = selectedFullPinyin();
+    learnRecord.committedWord = sentence();
+    learnRecord.appId = personal.resolvedActiveApp();
+    learnRecord.inputRole = personal.activeInputRole();
+    if (!d->contextWords_.empty()) {
+        learnRecord.prevContextWord = d->contextWords_.back().word();
+        if (d->contextWords_.size() >= 2) {
+            auto prev2It = std::prev(d->contextWords_.end(), 2);
+            learnRecord.prev2ContextWord = prev2It->word();
+        }
+    }
+    if (d->tapHints_.size() == userInput().size()) {
+        learnRecord.tapHints = d->tapHints_;
+    }
+    // A synthetic continuation is learned by the scoped memory only. It was
+    // not decoded from these taps and must not graduate into the global
+    // dictionary, train touch positions, or bias unrelated applications.
+    // Still reinforce Typed-Slot / session semantic context so slot chips
+    // properly credit channel 4 and warm the active semantic field.
+    if (d->selected_.size() == 1 && d->selected_.front().size() == 1 &&
+        d->selected_.front().front().type_ == SelectedPinyinType::ScopedRecall) {
+        if (d->ime_->adaptiveCandidateLearning() &&
+            !learnRecord.committedWord.empty()) {
+            personal.userTwin().reinforceSlotSelection(
+                personal.twinContext(), d->pendingTwinBeforeText_,
+                learnRecord.committedWord, learnRecord.targetPinyin,
+                /*isExplicitSelection=*/true);
+        }
+        d->pendingTwinBeforeText_.clear();
+        d->pendingTwinChooseLatencyMs_ = 0.0F;
+        d->pendingTwinSelfInfo_ = 0.0F;
+        learnRecord.scopedRecall = true;
+        learnRecord.valid = true;
+        d->lastLearnRecord_ = std::move(learnRecord);
+        d->pendingObs_.clear();
+        return;
+    }
+
+    std::string firstSkippedTopWord;
+    std::string firstRunnerUpWord;
+    float preChosenPrefScore = 0.0F;
+    float preCompPrefScore = 0.0F;
+    float preChosenSeqScore = 0.0F;
+    float preCompSeqScore = 0.0F;
+    float preChosenEphScore = 0.0F;
+    float preCompEphScore = 0.0F;
+    if (d->pendingObs_.size() == 1 && d->ime_->adaptiveCandidateLearning()) {
+        // Sample pre-commit external channel features (Pref / Seq / Ephemeral)
+        // BEFORE recordCandidateSelection mutates candidatePrefs_ so the online
+        // pairwise rerank weight learner observes unbiased pre-update signals.
+        // Only run on single-selection commits so `obs.chosenWord` aligns 1:1
+        // with `twinObs.word` and `compWord`!
+        const auto &obs = d->pendingObs_.front();
+        const std::string_view compWord =
+            (obs.displayedRank > 0 && !obs.skippedTopWord.empty() &&
+             obs.skippedTopWord != obs.chosenWord)
+                ? std::string_view(obs.skippedTopWord)
+                : ((obs.displayedRank == 0 && !obs.runnerUpWord.empty() &&
+                    obs.runnerUpWord != obs.chosenWord)
+                       ? std::string_view(obs.runnerUpWord)
+                       : std::string_view{});
+        if (!obs.chosenWord.empty() && !compWord.empty()) {
+            const std::string_view compPy =
+                (obs.displayedRank > 0 && !obs.skippedTopPinyin.empty())
+                    ? std::string_view(obs.skippedTopPinyin)
+                    : std::string_view(obs.targetPinyin);
+            auto evalPrefFeature = [&](std::string_view py,
+                                       std::string_view word,
+                                       float &outCtx) -> float {
+                const float sP =
+                    personal.scoreCandidate({}, py, word, false, true);
+                const float sR =
+                    personal.scoreCandidate(obs.rawInput, {}, word, true, false);
+                outCtx = std::clamp(
+                    personal.scoreContextualCandidate(obs.prevWord, py, word),
+                    0.0F, 2.65F);
+                return std::max(sP, sR) + 0.20F * std::min(sP, sR) + outCtx;
+            };
+            float chosenCtx = 0.0F;
+            float compCtx = 0.0F;
+            preChosenPrefScore =
+                evalPrefFeature(obs.targetPinyin, obs.chosenWord, chosenCtx);
+            preCompPrefScore = evalPrefFeature(compPy, compWord, compCtx);
+            preChosenEphScore = personal.scoreEphemeralEntity(obs.chosenWord);
+            preCompEphScore = personal.scoreEphemeralEntity(compWord);
+            if (personal.habits().options().enabled &&
+                personal.activeInputRole() != InputRole::SearchQuery) {
+                auto hctx = personal.habitContext();
+                std::string before;
+                if (!d->contextWords_.empty()) {
+                    hctx.previous = d->contextWords_.back().word();
+                    if (d->contextWords_.size() >= 2) {
+                        hctx.penultimate =
+                            std::prev(d->contextWords_.end(), 2)->word();
+                    }
+                    const size_t skip =
+                        d->contextWords_.size() > 6
+                            ? (d->contextWords_.size() - 6)
+                            : 0;
+                    auto it = std::next(d->contextWords_.begin(),
+                                        static_cast<ptrdiff_t>(skip));
+                    for (; it != d->contextWords_.end(); ++it) {
+                        before += it->word();
+                    }
+                }
+                if (!before.empty() || personal.habits().options().scenes) {
+                    const std::array<std::string_view, 2> wv{obs.chosenWord,
+                                                             compWord};
+                    const std::array<std::string_view, 2> pv{obs.targetPinyin,
+                                                             compPy};
+                    std::array<float, 2> sb{};
+                    std::array<uint8_t, 2> so{};
+                    personal.habits().scoreCandidatesBatch(hctx, before, wv, pv,
+                                                           sb, so);
+                    auto deductCtxOverlap = [](float rawSeq, uint8_t ord,
+                                               float ctxS) {
+                        if (rawSeq <= 0.01F) return 0.0F;
+                        if (ord == 2) return std::max(0.0F, rawSeq - ctxS);
+                        if (ord >= 3) {
+                            return std::max(
+                                0.0F, rawSeq - std::min(0.45F, ctxS * 0.20F));
+                        }
+                        return rawSeq;
+                    };
+                    preChosenSeqScore =
+                        deductCtxOverlap(sb[0], so[0], chosenCtx);
+                    preCompSeqScore = deductCtxOverlap(sb[1], so[1], compCtx);
+                }
             }
-            if (learnCand) {
-                personal.recordCandidateSelection(
+        }
+    }
+    if (!d->pendingObs_.empty()) {
+        const bool learnCorr = d->ime_->adaptiveCorrectionLearning();
+        const bool learnCand = d->ime_->adaptiveCandidateLearning();
+        for (const auto &obs : d->pendingObs_) {
+            if (firstSkippedTopWord.empty() && !obs.skippedTopWord.empty()) {
+                firstSkippedTopWord = obs.skippedTopWord;
+            }
+            if (firstRunnerUpWord.empty() && !obs.runnerUpWord.empty()) {
+                firstRunnerUpWord = obs.runnerUpWord;
+            }
+            if (!obs.chosenWord.empty()) {
+                learnRecord.partials.push_back(PartialLearnEntry{
                     obs.rawInput, obs.targetPinyin, obs.chosenWord,
-                    obs.skippedTopWord, obs.skippedTopPinyin,
-                    obs.wasCorrection);
+                    obs.wasCorrection, obs.prevWord});
+            }
+            if (obs.wasCorrection) {
+                learnRecord.wasCorrection = true;
+                learnRecord.correctionOps.insert(
+                    learnRecord.correctionOps.end(), obs.confirmedOps.begin(),
+                    obs.confirmedOps.end());
+            }
+            if (obs.displayedRank > learnRecord.displayedRank) {
+                learnRecord.displayedRank = obs.displayedRank;
+            }
+            if (obs.displayedRank > 0) {
+                personal.recordStageLoss(
+                    obs.rerankPromotedTop
+                        ? PinyinPersonalProfile::LossStage::Rerank
+                        : PinyinPersonalProfile::LossStage::Lattice);
+            }
+            if (learnCorr) {
+                personal.recordCorrection(
+                    obs.confirmedOps, obs.rejectedOps, obs.correctionFeedback,
+                    obs.displayedRank > 0 ? 1.0F : 0.35F);
+            }
+            if (learnCand && !obs.chosenWord.empty()) {
+                const bool rerankAcceptedTop =
+                    (obs.displayedRank == 0 && obs.rerankPromotedTop);
+                if (!rerankAcceptedTop) {
+                    personal.recordCandidateSelection(
+                        obs.rawInput, obs.targetPinyin, obs.chosenWord,
+                        obs.skippedTopWord, obs.skippedTopPinyin,
+                        obs.wasCorrection, obs.skippedTopWasCorrection,
+                        obs.prevWord);
+                }
+                for (const auto &ip : obs.intraNodePairs) {
+                    personal.recordContextualCandidatePair(
+                        ip.prevWord, ip.targetPinyin, ip.chosenWord,
+                        ip.skippedWord);
+                }
+                if (!obs.skippedRunners.empty()) {
+                    personal.recordSkippedCandidates(
+                        obs.rawInput, obs.skippedRunners, obs.prevWord);
+                }
             }
         }
         d->pendingObs_.clear();
     }
 
-    if (d->ime_->adaptiveBackspaceLearning() && !d->sp_ &&
-        !d->backtrackPeakRaw_.empty() &&
-        d->backtrackStartOffset_ < userInput().size()) {
+    if (d->ime_->adaptiveCandidateLearning()) {
+        personal.recordCommitStats(learnRecord.appId, learnRecord.committedWord,
+                                   learnRecord.displayedRank);
+        for (const auto &w : selectedWords()) {
+            if (!w.empty()) {
+                personal.observeMixedWord(w);
+            }
+        }
+    }
+
+    const bool willObserveTwinCommit =
+        d->ime_->adaptiveCandidateLearning() &&
+        !learnRecord.committedWord.empty();
+
+    // Closed-loop supervised spatial touch update: use the final confirmed
+    // target pinyin (full, abbreviated initials, or shuangpin) to adapt per-key
+    // 2x2 Gaussians, directional transition drift, and device graze baseline.
+    // For Shuangpin, defer recordTouchCommit until AFTER observeCommit(twinObs)
+    // so observeAlignedTaps attaches its motor undo snapshot onto lastUndo
+    // instead of being overwritten by observeCommit!
+    const bool twinMotorViaTouchCommit =
+        d->sp_ && d->ime_->adaptiveCorrectionLearning() &&
+        d->tapHints_.size() == userInput().size();
+    const bool shouldRecordTouch =
+        d->ime_->adaptiveCorrectionLearning() &&
+        (!learnRecord.targetPinyin.empty() || d->sp_) &&
+        d->tapHints_.size() == userInput().size();
+    if (shouldRecordTouch &&
+        !(willObserveTwinCommit && twinMotorViaTouchCommit)) {
+        personal.recordTouchCommit(
+            userInput(), learnRecord.targetPinyin, d->tapHints_, d->sp_,
+            learnRecord.wasCorrection,
+            /*skipTwinMotor=*/willObserveTwinCommit && !twinMotorViaTouchCommit,
+            d->matchState_.shuangpinProfile().get());
+    }
+
+    // Mio-HBT Hierarchical Bayesian User Twin unified commit observation.
+    if (willObserveTwinCommit) {
+        float avgDt = 0.0F;
+        int dtCount = 0;
+        for (size_t i = 1; i < d->tapHints_.size(); ++i) {
+            const float dt = d->tapHints_[i].dtMs;
+            if (dt >= 25.0F && dt <= 800.0F) {
+                avgDt += dt;
+                ++dtCount;
+            }
+        }
+        if (dtCount > 0) {
+            avgDt /= static_cast<float>(dtCount);
+        }
+        std::string beforeText = std::move(d->pendingTwinBeforeText_);
+        if (beforeText.empty() && !learnRecord.prevContextWord.empty()) {
+            beforeText = learnRecord.prev2ContextWord +
+                         learnRecord.prevContextWord;
+        }
+        const auto segWordStrings = selectedWords();
+        std::vector<std::string_view> segWordViews;
+        if (segWordStrings.size() >= 2) {
+            segWordViews.reserve(segWordStrings.size());
+            for (const auto &sw : segWordStrings) {
+                if (!sw.empty()) {
+                    segWordViews.push_back(sw);
+                }
+            }
+        }
+        PinyinUserTwin::CommitObservation twinObs;
+        twinObs.ctx = personal.twinContext();
+        twinObs.beforeText = beforeText;
+        twinObs.word = learnRecord.committedWord;
+        twinObs.targetPinyin = learnRecord.targetPinyin;
+        twinObs.rawInput = learnRecord.rawInput;
+        twinObs.skippedTopWord = firstSkippedTopWord;
+        twinObs.runnerUpWord = firstRunnerUpWord;
+        twinObs.segmentWords = segWordViews;
+        twinObs.tapHints =
+            (d->ime_->adaptiveCorrectionLearning() &&
+             !twinMotorViaTouchCommit &&
+             d->tapHints_.size() == userInput().size())
+                ? std::span<const PinyinTapHint>(d->tapHints_)
+                : std::span<const PinyinTapHint>{};
+        twinObs.displayedRank = learnRecord.displayedRank;
+        twinObs.wasCorrection = learnRecord.wasCorrection;
+        twinObs.isPrediction = false;
+        twinObs.isShuangpin = d->sp_;
+        twinObs.isLandscape =
+            (personal.touchPosture() == TouchPosture::Landscape);
+        twinObs.chooseLatencyMs = d->pendingTwinChooseLatencyMs_;
+        twinObs.avgKeyDtMs = avgDt;
+        twinObs.selfInfo = d->pendingTwinSelfInfo_;
+        twinObs.chosenPrefScore = preChosenPrefScore;
+        twinObs.competitorPrefScore = preCompPrefScore;
+        twinObs.chosenSeqScore = preChosenSeqScore;
+        twinObs.competitorSeqScore = preCompSeqScore;
+        twinObs.chosenEphScore = preChosenEphScore;
+        twinObs.competitorEphScore = preCompEphScore;
+        personal.userTwin().observeCommit(twinObs);
+        if (shouldRecordTouch && twinMotorViaTouchCommit) {
+            personal.recordTouchCommit(
+                userInput(), learnRecord.targetPinyin, d->tapHints_, d->sp_,
+                learnRecord.wasCorrection,
+                /*skipTwinMotor=*/false,
+                d->matchState_.shuangpinProfile().get());
+        }
+        d->pendingTwinChooseLatencyMs_ = 0.0F;
+        d->pendingTwinSelfInfo_ = 0.0F;
+    } else {
+        d->pendingTwinBeforeText_.clear();
+        d->pendingTwinChooseLatencyMs_ = 0.0F;
+        d->pendingTwinSelfInfo_ = 0.0F;
+    }
+
+    if (hasBacktrackCandidate) {
+        learnRecord.backtrackFailedRaw = d->backtrackPeakRaw_;
         const auto finalTailRaw =
             std::string_view(userInput()).substr(d->backtrackStartOffset_);
         std::string tailWord;
@@ -1369,34 +3398,79 @@ void PinyinContext::learn() {
         d->ime_->personalProfile().recordBacktrackCorrection(
             d->backtrackPeakRaw_, finalTailRaw, tailPinyin, tailWord,
             d->ime_->adaptiveCorrectionLearning());
+        if (d->ime_->adaptiveCorrectionLearning() && !d->sp_ &&
+            !tailPinyin.empty() && !tailWord.empty()) {
+            d->ime_->personalProfile().userTwin().observeBacktrackPhonology(
+                d->backtrackPeakRaw_, tailPinyin, tailWord,
+                d->ime_->personalProfile().twinContext().day);
+        }
+        // Complete Stage-Loss Attribution for Graph vs Trie vs Lattice on backtrack
+        if (!tailWord.empty()) {
+            const bool wasInPeakTop =
+                std::ranges::find(d->backtrackPeakCandidates_, tailWord) !=
+                d->backtrackPeakCandidates_.end();
+            if (wasInPeakTop) {
+                if (learnRecord.displayedRank == 0) {
+                    personal.recordStageLoss(
+                        PinyinPersonalProfile::LossStage::Lattice);
+                }
+            } else {
+                const bool inDict =
+                    !tailPinyin.empty() &&
+                    (d->ime_->dict()->lookupWord(PinyinDictionary::SystemDict,
+                                                 tailPinyin, tailWord) ||
+                     d->ime_->dict()->lookupWord(PinyinDictionary::UserDict,
+                                                 tailPinyin, tailWord));
+                personal.recordStageLoss(
+                    inDict ? PinyinPersonalProfile::LossStage::Graph
+                           : PinyinPersonalProfile::LossStage::Trie);
+            }
+        }
     }
     d->backtrackPeakRaw_.clear();
+    d->backtrackPeakCandidates_.clear();
     d->backtrackStartOffset_ = 0;
     d->backtracking_ = false;
 
     std::vector<HistoryBigram::WordWithCode> newSentence;
-    if (auto [result, encodedWordPinyin] = d->learnWord();
+    if (auto [result, encodedWordPinyin, stPy, stWord] = d->learnWord();
         result != LearnWordResult::Ignored) {
+        learnRecord.addedToUserDict = true;
+        learnRecord.addedUserDictPinyin = stPy;
+        learnRecord.addedUserDictWord = stWord;
         // Do not insert custom to history for the first time.
         if (result == LearnWordResult::Normal) {
             // Create new sentence with the whole new learned word.
             newSentence.push_back({sentence(), encodedWordPinyin});
         } else {
+            learnRecord.valid = true;
+            d->lastLearnRecord_ = std::move(learnRecord);
             return;
         }
     } else {
+        if (!stPy.empty() && !stWord.empty()) {
+            learnRecord.wasStagingCandidate = true;
+            learnRecord.stagingPinyin = std::move(stPy);
+            learnRecord.stagingWord = std::move(stWord);
+        }
         newSentence = selectedWordsWithPinyin();
     }
 
+    // Always finalize lastLearnRecord_ BEFORE returning on non-pinyin segments
+    // so Spell/Custom/mixed Chinese+English commits still support Undo,
+    // Tap-to-Revert, and clean Habit chain transitions.
+    learnRecord.valid = true;
     if (std::ranges::any_of(newSentence, [](const auto &word) {
             return word.second.empty();
         })) {
-        // Don't add to history if there is any non-pinyin word.
+        d->lastLearnRecord_ = std::move(learnRecord);
         return;
     }
 
     auto context = contextWordsWithPinyin();
-    d->ime_->model()->history().addWithContext(contextWordsWithPinyin(),
+    learnRecord.sentence = newSentence;
+    d->lastLearnRecord_ = learnRecord;
+    d->ime_->model()->history().addWithContext(context,
                                                std::move(newSentence));
 }
 
@@ -1477,5 +3551,240 @@ bool PinyinContext::learnWord() { return false; }
 PinyinIME *PinyinContext::ime() const {
     FCITX_D();
     return d->ime_;
+}
+
+bool PinyinContext::typeWithTapHint(std::string_view s,
+                                    const PinyinTapHint &hint) {
+    FCITX_D();
+    d->queuedTapHint_ = hint;
+    const bool res = type(s);
+    d->queuedTapHint_.reset();
+    return res;
+}
+
+std::span<const PinyinTapHint> PinyinContext::activeTapHints() const {
+    FCITX_D();
+    if (d->overrideTapHints_) {
+        return *d->overrideTapHints_;
+    }
+    return d->activeTapHintsSub(selectedLength());
+}
+
+void PinyinContext::seedBacktrackFailedRaw(std::string_view raw) {
+    FCITX_D();
+    if (raw.empty() || d->sp_) {
+        return;
+    }
+    d->backtrackPeakRaw_.assign(raw);
+    d->backtrackStartOffset_ = 0;
+    d->backtracking_ = true;
+}
+
+const PinyinContext::LastLearnRecord &
+PinyinContext::lastLearnRecord() const {
+    FCITX_D();
+    return d->lastLearnRecord_;
+}
+
+bool PinyinContext::unlearnCommit(const LastLearnRecord &record) {
+    FCITX_D();
+    if (!record.valid) {
+        return false;
+    }
+    if (record.scopedRecall) {
+        d->lastLearnRecord_ = {};
+        return true;
+    }
+    if (!record.sentence.empty()) {
+        d->ime_->model()->history().undoLatest(record.sentence);
+    }
+    auto &personal = d->ime_->personalProfile();
+    const bool corrFlag =
+        record.wasCorrection && d->ime_->adaptiveCorrectionLearning();
+    const bool wasTop1 = (record.displayedRank == 0);
+    if (record.partials.size() > 1) {
+        for (const auto &part : record.partials) {
+            personal.unlearnPartialCandidate(part.rawInput, part.targetPinyin,
+                                             part.committedWord, part.prevWord);
+        }
+        personal.unlearnCommit(record.rawInput, record.targetPinyin,
+                               record.committedWord, corrFlag,
+                               record.correctionOps, wasTop1,
+                               record.backtrackFailedRaw,
+                               record.prevContextWord);
+    } else {
+        personal.unlearnCommit(record.rawInput, record.targetPinyin,
+                               record.committedWord, corrFlag,
+                               record.correctionOps, wasTop1,
+                               record.backtrackFailedRaw,
+                               record.prevContextWord);
+    }
+    if (record.wasStagingCandidate && !record.stagingPinyin.empty() &&
+        !record.stagingWord.empty()) {
+        personal.rejectStagingPhrase(record.stagingPinyin, record.stagingWord);
+    }
+    if (record.addedToUserDict && !record.addedUserDictPinyin.empty() &&
+        !record.addedUserDictWord.empty()) {
+        d->ime_->dict()->removeWord(PinyinDictionary::UserDict,
+                                    record.addedUserDictPinyin,
+                                    record.addedUserDictWord);
+    }
+    if (d->lastLearnRecord_.valid &&
+        d->lastLearnRecord_.committedWord == record.committedWord &&
+        d->lastLearnRecord_.rawInput == record.rawInput) {
+        d->lastLearnRecord_.valid = false;
+    }
+    return true;
+}
+
+void PinyinContext::setDisplayRerankSnapshot(DisplayRerankSnapshot snapshot) {
+    FCITX_D();
+    d->displaySnapshot_ = std::move(snapshot);
+}
+
+void PinyinContext::clearDisplayRerankSnapshot() {
+    FCITX_D();
+    d->displaySnapshot_ = {};
+}
+
+void PinyinContext::setPendingTwinMeta(std::string beforeText,
+                                       float chooseLatencyMs, float selfInfo) {
+    FCITX_D();
+    d->pendingTwinBeforeText_ = std::move(beforeText);
+    d->pendingTwinChooseLatencyMs_ = chooseLatencyMs;
+    d->pendingTwinSelfInfo_ = selfInfo;
+}
+
+bool PinyinContext::candidateIsCorrection(size_t idx) const {
+    FCITX_D();
+    const auto &cands = candidatesToCursor();
+    if (idx >= cands.size()) {
+        return false;
+    }
+    return d->isCandidateCorrection(cands[idx]);
+}
+
+bool PinyinContext::candidateIsUserDict(size_t idx) const {
+    FCITX_D();
+    const auto &cands = candidatesToCursor();
+    if (idx >= cands.size() || cands[idx].sentence().empty()) {
+        return false;
+    }
+    if (d->sensitiveField_) {
+        return false;
+    }
+    const auto &cand = cands[idx];
+    if (cand.sentence().size() == 1) {
+        const auto py = candidateFullPinyin(cand);
+        if (!py.empty() &&
+            d->ime_->dict()->lookupWord(PinyinDictionary::UserDict, py,
+                                        cand.toString())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+float PinyinContext::candidatePersonalScore(size_t idx) const {
+    FCITX_D();
+    if (!d->needCandidatesToCursor() &&
+        idx < d->cachedCandidatePersonalScores_.size() &&
+        d->cachedCandidatePersonalScores_.size() == d->candidates_.size()) {
+        return d->cachedCandidatePersonalScores_[idx];
+    }
+    const auto &cands = candidatesToCursor();
+    if (idx >= cands.size() || cands[idx].sentence().empty()) {
+        return 0.0F;
+    }
+    if (d->sensitiveField_) {
+        return 0.0F;
+    }
+    const auto &cand = cands[idx];
+    const auto &personal = d->ime_->personalProfile();
+    const std::string leadingPrevWord = d->currentLeadingPrevWord();
+    const auto scoringBatch = personal.beginScoringBatch(leadingPrevWord);
+    const auto rawSeg =
+        candidateRawSegment(d->segs_, cand, d->effectiveCandidateEnd(cand));
+    const auto fullPy = candidateFullPinyin(cand);
+    const auto word = cand.toString();
+    const bool isSingleNode = (cand.sentence().size() == 1);
+    float alreadyAppliedLattice = 0.0F;
+    float alreadyAppliedCtxY = 0.0F;
+    float contextualScore = 0.0F;
+    float nodeTwinResidual = 0.0F;
+    if (d->ime_->adaptiveCandidateLearning()) {
+        const bool hasCtx = personal.hasEncodedContextualPrefs();
+        const bool hasTwin = personal.userTwin().enabled() &&
+                             (personal.userTwin().personaCount() > 0 ||
+                              personal.userTwin().semanticVocabSize() > 0);
+        const uint64_t twinNow =
+            (!isSingleNode && hasTwin) ? personal.twinContext().now : 0ULL;
+        const auto &sent = cand.sentence();
+        for (size_t ni = 0; ni < sent.size(); ++ni) {
+            const auto &pn = sent[ni]->as<PinyinLatticeNode>();
+            const float nodeLatBoost = pn.latticePersonalBoost();
+            alreadyAppliedLattice += nodeLatBoost;
+            if (hasCtx && !pn.encodedPinyin().empty()) {
+                const std::string_view prevW =
+                    (ni == 0) ? std::string_view(leadingPrevWord)
+                              : std::string_view(sent[ni - 1]->word());
+                if (!prevW.empty()) {
+                    const float ctxY = personal.scoreNodeContextualEncoded(
+                        prevW, pn.encodedPinyin(), pn.word());
+                    alreadyAppliedLattice += ctxY;
+                    alreadyAppliedCtxY += ctxY;
+                    const auto nodePy =
+                        PinyinEncoder::decodeFullPinyin(pn.encodedPinyin());
+                    contextualScore += personal.scoreContextualCandidate(
+                        prevW, nodePy, pn.word());
+                }
+            }
+            if (!isSingleNode && hasTwin && !pn.word().empty() &&
+                fcitx::utf8::length(pn.word()) >= 2) {
+                const float fullTwin =
+                    personal.userTwin()
+                        .scoreCandidateTwin(pn.word(), twinNow)
+                        .total;
+                if (fullTwin > 0.01F) {
+                    const float bakedTwin =
+                        nodeLatBoost > 1e-4F
+                            ? std::min(nodeLatBoost, fullTwin * 0.85F)
+                            : 0.0F;
+                    nodeTwinResidual += std::max(0.0F, fullTwin - bakedTwin);
+                }
+            }
+        }
+        if (nodeTwinResidual > 0.0F) {
+            nodeTwinResidual = 1.45F * std::tanh(nodeTwinResidual / 1.45F);
+        }
+        if (hasCtx && !isSingleNode && !leadingPrevWord.empty()) {
+            contextualScore = std::max(
+                contextualScore,
+                personal.scoreContextualCandidate(leadingPrevWord, fullPy,
+                                                  word));
+        }
+        contextualScore = std::clamp(contextualScore, 0.0F, 2.65F);
+    }
+    return personal
+        .scoreUnifiedCandidate(
+            rawSeg, fullPy, word, d->ime_->adaptiveCandidateLearning(),
+            d->ime_->adaptiveBackspaceLearning() && !d->sp_,
+            alreadyAppliedLattice, isSingleNode, contextualScore,
+            alreadyAppliedCtxY, nodeTwinResidual, cand.sentence().size())
+        .total;
+}
+
+size_t PinyinContext::candidateSelectLength(size_t idx) const {
+    FCITX_D();
+    const auto &cands = candidatesToCursor();
+    if (idx >= cands.size()) {
+        return 0;
+    }
+    return d->effectiveCandidateEnd(cands[idx]);
+}
+
+float PinyinContext::effectiveExactProtectMargin() const {
+    FCITX_D();
+    return d->effectiveExactProtectMargin_;
 }
 } // namespace libime

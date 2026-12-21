@@ -25,6 +25,13 @@ void PinyinMatchState::clear() {
     d->matchedPaths_.clear();
     d->nodeCacheMap_.clear();
     d->matchCacheMap_.clear();
+    d->phoneticArcs_.clear();
+}
+
+void PinyinMatchState::clearPaths() {
+    FCITX_D();
+    d->matchedPaths_.clear();
+    d->phoneticArcs_.clear();
 }
 
 void PinyinMatchState::discardNode(
@@ -63,10 +70,15 @@ PinyinMatchState::shuangpinProfile() const {
 std::shared_ptr<const PinyinCorrectionProfile>
 PinyinMatchState::correctionProfile() const {
     FCITX_D();
-    if (d->context_->ime()->fuzzyFlags().testAny(
-            PinyinFuzzyFlags{PinyinFuzzyFlag::Correction,
-                            PinyinFuzzyFlag::SmartCorrection,
-                            PinyinFuzzyFlag::SmartCorrectionFar})) {
+    if (d->context_->ime()->fuzzyFlags().testAny(PinyinFuzzyFlags{
+            PinyinFuzzyFlag::Correction,
+            PinyinFuzzyFlag::SmartCorrection,
+            PinyinFuzzyFlag::SmartCorrectionFar,
+            PinyinFuzzyFlag::SmartCorrectionAmbiguous,
+            PinyinFuzzyFlag::SmartCorrectionSwap,
+            PinyinFuzzyFlag::SmartCorrectionInsert,
+            PinyinFuzzyFlag::SmartCorrectionOmit,
+            PinyinFuzzyFlag::SmartCorrectionOmitInitialAmbiguous})) {
         return d->context_->ime()->correctionProfile();
     }
     return {};
@@ -75,6 +87,36 @@ PinyinMatchState::correctionProfile() const {
 size_t PinyinMatchState::partialLongWordLimit() const {
     FCITX_D();
     return d->context_->ime()->partialLongWordLimit();
+}
+
+std::span<const PinyinTapHint> PinyinMatchState::tapHints() const {
+    FCITX_D();
+    return d->context_->activeTapHints();
+}
+
+const PinyinPersonalProfile *PinyinMatchState::personalProfile() const {
+    FCITX_D();
+    return &d->context_->ime()->personalProfile();
+}
+
+bool PinyinMatchState::adaptiveCorrectionLearning() const {
+    FCITX_D();
+    return d->context_->ime()->adaptiveCorrectionLearning();
+}
+
+void PinyinMatchState::setPhoneticArcs(PhoneticEdgeArcMap arcs) {
+    FCITX_D();
+    d->phoneticArcs_ = std::move(arcs);
+}
+
+void PinyinMatchState::clearPhoneticArcs() {
+    FCITX_D();
+    d->phoneticArcs_.clear();
+}
+
+const PhoneticEdgeArcMap &PinyinMatchState::phoneticArcs() const {
+    FCITX_D();
+    return d->phoneticArcs_;
 }
 
 void PinyinMatchState::discardDictionary(size_t idx) {

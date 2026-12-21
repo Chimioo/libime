@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #include "pinyinime.h"
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -28,6 +29,7 @@ public:
         : fcitx::QPtrHolder<PinyinIME>(q), dict_(std::move(dict)),
           model_(std::move(model)),
           decoder_(std::make_unique<PinyinDecoder>(dict_.get(), model_.get())) {
+        decoder_->setIME(q);
         model_->setCodeExtractor([](const WordNode *node) -> std::string {
             if (const auto *pinyinNode =
                     dynamic_cast<const PinyinLatticeNode *>(node)) {
@@ -66,7 +68,9 @@ public:
 PinyinIME::PinyinIME(std::unique_ptr<PinyinDictionary> dict,
                      std::unique_ptr<UserLanguageModel> model)
     : d_ptr(std::make_unique<PinyinIMEPrivate>(this, std::move(dict),
-                                               std::move(model))) {}
+                                               std::move(model))) {
+    d_ptr->personalProfile_.bindHistory(d_ptr->model_->history());
+}
 
 PinyinIME::~PinyinIME() {}
 
@@ -245,8 +249,18 @@ bool PinyinIME::adaptiveCorrectionLearning() const {
     return d->adaptiveCorrectionLearning_;
 }
 
+float PinyinIME::exactCorrectionMargin() const {
+    constexpr float baseMargin = 1.45F;
+    return adaptiveCorrectionLearning()
+               ? std::clamp(baseMargin - personalProfile().corrToleranceBias() *
+                                             0.75F,
+                            0.50F, 2.20F)
+               : baseMargin;
+}
+
 void PinyinIME::setAdaptiveCandidateLearning(bool enabled) {
     FCITX_D();
+    d->personalProfile_.setCandidateLearningEnabled(enabled);
     if (d->adaptiveCandidateLearning_ != enabled) {
         d->adaptiveCandidateLearning_ = enabled;
         emit<PinyinIME::optionChanged>();

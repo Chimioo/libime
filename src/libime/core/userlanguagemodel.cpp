@@ -80,6 +80,8 @@ void UserLanguageModel::load(std::istream &in) {
     FCITX_D();
     HistoryBigram history;
     history.setUnknownPenalty(d->history_.unknownPenalty());
+    history.setUseOnlyUnigram(d->useOnlyUnigram_);
+    history.setScope(d->history_.scope());
     history.load(in);
     d->history_ = std::move(history);
 }
@@ -130,7 +132,13 @@ float UserLanguageModel::score(const State &state, const WordNode &word,
     }
     const auto *prev = d->wordFromState(state);
     float userScore;
-    if (d->extractor_) {
+    if (word.idx() == endSentence() && word.word().empty()) {
+        const std::string_view prevW =
+            prev ? std::string_view(prev->word()) : std::string_view{};
+        const std::string_view prevCode =
+            (prev && d->extractor_) ? d->extractor_(prev) : std::string_view{};
+        userScore = d->history_.scoreWithCode({prevW, prevCode}, {"</s>", ""});
+    } else if (d->extractor_) {
         userScore = d->history_.scoreWithCode(prev, &word, d->extractor_);
     } else {
         userScore = d->history_.score(prev, &word);

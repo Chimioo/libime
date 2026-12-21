@@ -4,10 +4,14 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #include "pinyincorrectionprofile.h"
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -15,58 +19,55 @@
 #include <fcitx-utils/macros.h>
 #include "pinyindata.h"
 #include "pinyinencoder.h"
+#include "pinyintap.h"
 
 namespace libime {
 
 namespace {
 
-// QWERTY geometry with row stagger. Row 1 is offset by 0.5, row 2 by 1.0,
-// matching a real keyboard where `a` sits between `q` and `w`.
-struct KeyPos {
-    float x;
-    float y;
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string &s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
 };
 
-std::unordered_map<char, KeyPos> qwertyKeyPositions(float row2Offset = 1.0F) {
-    std::unordered_map<char, KeyPos> pos;
-    const std::string row0 = "qwertyuiop";
-    const std::string row1 = "asdfghjkl";
-    const std::string row2 = "zxcvbnm";
-    for (size_t i = 0; i < row0.size(); i++) {
-        pos[row0[i]] = {static_cast<float>(i), 0.0F};
+struct TransparentStringEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+        return a == b;
     }
-    for (size_t i = 0; i < row1.size(); i++) {
-        pos[row1[i]] = {static_cast<float>(i) + 0.5F, 1.0F};
-    }
-    for (size_t i = 0; i < row2.size(); i++) {
-        pos[row2[i]] = {static_cast<float>(i) + row2Offset, 2.0F};
-    }
-    return pos;
-}
+};
 
 enum class NeighborTier { Close, Far };
 
 using WeightedNeighborMap =
     std::unordered_map<char, std::vector<std::pair<char, NeighborTier>>>;
 
-// Build 2D neighbor map: close neighbors get a small penalty, far neighbors
-// get a medium penalty. This covers vertical and diagonal slips that the
-// old same-row-only mapping missed.
 WeightedNeighborMap smartQwertyNeighbors() {
-    // Match mobile 9-key row1 + Caps-padded 7-key row2 geometry (1.5F offset).
-    auto pos = qwertyKeyPositions(1.5F);
     WeightedNeighborMap result;
-    for (const auto &[c1, p1] : pos) {
-        for (const auto &[c2, p2] : pos) {
+    for (char c1 = 'a'; c1 <= 'z'; ++c1) {
+        auto p1 = canonicalQwertyPos(c1);
+        if (!p1) {
+            continue;
+        }
+        for (char c2 = 'a'; c2 <= 'z'; ++c2) {
             if (c1 == c2) {
                 continue;
             }
-            float dx = p1.x - p2.x;
-            float dy = p1.y - p2.y;
+            auto p2 = canonicalQwertyPos(c2);
+            if (!p2) {
+                continue;
+            }
+            const float dx = p1->x - p2->x;
+            const float dy = p1->y - p2->y;
             if (std::abs(dy) > 1.01F) {
                 continue;
             }
-            float dist = std::sqrt(dx * dx + dy * dy);
+            const float dist = std::sqrt(dx * dx + dy * dy);
             if (dist <= 1.15F) {
                 result[c1].emplace_back(c2, NeighborTier::Close);
             } else if (dist <= 1.50F) {
@@ -77,10 +78,6 @@ WeightedNeighborMap smartQwertyNeighbors() {
     return result;
 }
 
-/*
- * Helper function to create mapping based on keyboard rows.
- * Function assume that the key can only be corrected to the key adjcent to it.
- */
 std::unordered_map<char, std::vector<char>>
 mappingFromRows(const std::vector<std::string> &rows) {
     std::unordered_map<char, std::vector<char>> result;
@@ -107,26 +104,65 @@ getProfileMapping(BuiltinPinyinCorrectionProfile profile) {
     case BuiltinPinyinCorrectionProfile::SmartQwerty:
         break;
     }
-
     return {};
 }
+
 } // namespace
 
 class PinyinCorrectionProfilePrivate {
 public:
+    bool isSmart_ = false;
     PinyinMap pinyinMap_;
     std::unordered_map<char, std::vector<char>> correctionMap_;
+    std::unordered_set<std::string, TransparentStringHash,
+                       TransparentStringEqual>
+        validExactPinyins_;
+    std::unordered_map<std::string, std::vector<SmartSyllableEntry>,
+                       TransparentStringHash, TransparentStringEqual>
+        smartTypoMap_;
+    std::array<uint32_t, 26> closeNeighborMask_{};
+    std::array<uint32_t, 26> allNeighborMask_{};
+
+    void markNeighbor(char a, char b, bool close) {
+        if (a < 'a' || a > 'z' || b < 'a' || b > 'z') {
+            return;
+        }
+        const uint32_t bit = 1U << static_cast<uint32_t>(b - 'a');
+        allNeighborMask_[static_cast<size_t>(a - 'a')] |= bit;
+        if (close) {
+            closeNeighborMask_[static_cast<size_t>(a - 'a')] |= bit;
+        }
+    }
 };
+
+namespace {
+void populateExactSet(
+    std::unordered_set<std::string, TransparentStringHash,
+                       TransparentStringEqual> &exactSet) {
+    const auto &base = getPinyinMapV2();
+    exactSet.reserve(512);
+    for (const auto &item : base) {
+        if (item.flags() == PinyinFuzzyFlag::None ||
+            item.flags() == PinyinFuzzyFlag::VE_UE) {
+            exactSet.insert(item.pinyin());
+        }
+    }
+}
+} // namespace
 
 PinyinCorrectionProfile::PinyinCorrectionProfile(
     BuiltinPinyinCorrectionProfile profile)
     : d_ptr(std::make_unique<PinyinCorrectionProfilePrivate>()) {
     FCITX_D();
+    populateExactSet(d->validExactPinyins_);
     if (profile == BuiltinPinyinCorrectionProfile::Qwerty) {
-        // Legacy basic profile: same-row adjacent only, single-error with
-        // Correction flag. Kept for back-compat / opt-out of smart.
         auto mapping = getProfileMapping(profile);
         d->correctionMap_ = mapping;
+        for (const auto &[chr, neighbors] : mapping) {
+            for (char sub : neighbors) {
+                d->markNeighbor(chr, sub, true);
+            }
+        }
         d->pinyinMap_ = getPinyinMapV2();
         if (mapping.empty()) {
             return;
@@ -154,120 +190,24 @@ PinyinCorrectionProfile::PinyinCorrectionProfile(
         }
         return;
     }
+
+    // Keep standard PinyinMap compact (~410 exact syllables + standard fuzzy).
+    // SmartQwerty no longer pre-expands an 8K static typo map: all dynamic
+    // spatial/timing/phonetic hypotheses are generated on-demand by the
+    // L1-resident PinyinSyllableTrie FST in pinyinsyllablefst.cpp.
+    d->pinyinMap_ = getPinyinMapV2();
     if (profile != BuiltinPinyinCorrectionProfile::SmartQwerty) {
-        d->pinyinMap_ = getPinyinMapV2();
         return;
     }
-    // Smart Qwerty: 2D geometry with tiered penalties.
-    // Close neighbors use the SmartCorrection flag, far neighbors use
-    // SmartCorrectionFar. Single-error expansion only.
+
+    d->isSmart_ = true;
     auto weighted = smartQwertyNeighbors();
-    // correctionMap_ keeps the unweighted union for shuangpin/back-compat.
     for (const auto &[chr, neighbors] : weighted) {
         auto &vec = d->correctionMap_[chr];
         for (const auto &[sub, tier] : neighbors) {
             vec.push_back(sub);
+            d->markNeighbor(chr, sub, tier == NeighborTier::Close);
         }
-    }
-    d->pinyinMap_ = getPinyinMapV2();
-    std::vector<PinyinEntry> newEntries;
-    std::unordered_set<std::string> seen;
-    auto dedupInsert = [&newEntries, &seen](
-                           std::string typo, PinyinInitial initial,
-                           PinyinFinal final_, PinyinFuzzyFlags flags) {
-        std::string key;
-        key.reserve(typo.size() + 4);
-        key += typo;
-        key.push_back('|');
-        key.push_back(static_cast<char>(initial));
-        key.push_back(static_cast<char>(final_));
-        key.push_back(static_cast<char>(flags.toInteger() & 0xff));
-        key.push_back(static_cast<char>((flags.toInteger() >> 8) & 0xff));
-        key.push_back(static_cast<char>((flags.toInteger() >> 16) & 0xff));
-        if (seen.insert(key).second) {
-            newEntries.emplace_back(typo.data(), initial, final_, flags);
-        }
-    };
-    // Collect base entries first (snapshot, since we insert later).
-    std::vector<PinyinEntry> baseEntries;
-    baseEntries.reserve(d->pinyinMap_.size());
-    for (const auto &item : d->pinyinMap_) {
-        // Avoid compounding existing typo/partial variants with SmartCorrection.
-        if (item.flags().test(PinyinFuzzyFlag::CommonTypo) ||
-            item.flags().test(PinyinFuzzyFlag::AdvancedTypo) ||
-            item.flags().test(PinyinFuzzyFlag::PartialFinal)) {
-            continue;
-        }
-        baseEntries.push_back(item);
-    }
-
-    auto insertSubstitutions = [&](NeighborTier targetTier,
-                                   PinyinFuzzyFlag flag) {
-        for (const auto &item : baseEntries) {
-            const auto &syllable = item.pinyin();
-            for (size_t i = 0; i < syllable.size(); i++) {
-                auto chr = syllable[i];
-                auto it = weighted.find(chr);
-                if (it == weighted.end()) {
-                    continue;
-                }
-                auto typo = syllable;
-                for (const auto &[sub, tier] : it->second) {
-                    if (tier != targetTier) {
-                        continue;
-                    }
-                    typo[i] = sub;
-                    dedupInsert(typo, item.initial(), item.final(),
-                                item.flags() | flag);
-                    typo[i] = chr;
-                }
-            }
-        }
-    };
-
-    // Insert lower-penalty variants first so dedupInsert retains best match.
-    insertSubstitutions(NeighborTier::Close, PinyinFuzzyFlag::SmartCorrection);
-
-    for (const auto &item : baseEntries) {
-        const auto &syllable = item.pinyin();
-        // Cover ui -> iu transposition omitted from AdvancedTypo.
-        for (size_t i = 0; i + 1 < syllable.size(); i++) {
-            if (syllable[i] == 'u' && syllable[i + 1] == 'i') {
-                auto typo = syllable;
-                std::swap(typo[i], typo[i + 1]);
-                dedupInsert(typo, item.initial(), item.final(),
-                            item.flags() | PinyinFuzzyFlag::SmartCorrection);
-            }
-        }
-    }
-
-    for (const auto &item : baseEntries) {
-        const auto &syllable = item.pinyin();
-        // Absorb accidental double-taps; chars valid across boundaries get Far.
-        for (size_t i = 0; i < syllable.size(); i++) {
-            const char chr = syllable[i];
-            if (i > 0 && chr == syllable[i - 1]) {
-                continue;
-            }
-            const bool canCrossBoundary =
-                (chr == 'a' || chr == 'e' || chr == 'o' || chr == 'n' ||
-                 chr == 'g' || chr == 'r');
-            const auto flag = canCrossBoundary
-                                  ? PinyinFuzzyFlag::SmartCorrectionFar
-                                  : PinyinFuzzyFlag::SmartCorrection;
-            std::string typo;
-            typo.reserve(syllable.size() + 1);
-            typo.append(syllable, 0, i + 1);
-            typo.push_back(chr);
-            typo.append(syllable, i + 1, std::string::npos);
-            dedupInsert(typo, item.initial(), item.final(),
-                        item.flags() | flag);
-        }
-    }
-
-    insertSubstitutions(NeighborTier::Far, PinyinFuzzyFlag::SmartCorrectionFar);
-    for (const auto &newEntry : newEntries) {
-        d->pinyinMap_.insert(newEntry);
     }
 }
 
@@ -275,13 +215,17 @@ PinyinCorrectionProfile::PinyinCorrectionProfile(
     const std::unordered_map<char, std::vector<char>> &mapping)
     : d_ptr(std::make_unique<PinyinCorrectionProfilePrivate>()) {
     FCITX_D();
+    populateExactSet(d->validExactPinyins_);
     d->correctionMap_ = mapping;
-    // Fill with the original pinyin map.
+    for (const auto &[chr, neighbors] : mapping) {
+        for (char sub : neighbors) {
+            d->markNeighbor(chr, sub, true);
+        }
+    }
     d->pinyinMap_ = getPinyinMapV2();
     if (mapping.empty()) {
         return;
     }
-    // Re-map all entry with the correction mapping.
     std::vector<PinyinEntry> newEntries;
     for (const auto &item : d->pinyinMap_) {
         for (size_t i = 0; i < item.pinyin().size(); i++) {
@@ -317,4 +261,58 @@ PinyinCorrectionProfile::correctionMap() const {
     FCITX_D();
     return d->correctionMap_;
 }
+
+std::span<const SmartSyllableEntry>
+PinyinCorrectionProfile::smartTypoEntries(std::string_view pinyin) const {
+    FCITX_D();
+    if (!d->isSmart_ || pinyin.empty() || pinyin.size() > 7) {
+        return {};
+    }
+    auto it = d->smartTypoMap_.find(pinyin);
+    if (it == d->smartTypoMap_.end()) {
+        return {};
+    }
+    return it->second;
+}
+
+bool PinyinCorrectionProfile::hasSmartTypo(std::string_view pinyin,
+                                           PinyinFuzzyFlags flags) const {
+    const auto entries = smartTypoEntries(pinyin);
+    for (const auto &e : entries) {
+        if (flags.test(e.flags)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PinyinCorrectionProfile::isValidExactSyllable(
+    std::string_view pinyin) const {
+    FCITX_D();
+    return d->validExactPinyins_.contains(pinyin);
+}
+
+bool PinyinCorrectionProfile::isCloseNeighbor(char a, char b) const {
+    FCITX_D();
+    if (a < 'a' || a > 'z' || b < 'a' || b > 'z') {
+        return false;
+    }
+    return (d->closeNeighborMask_[static_cast<size_t>(a - 'a')] &
+            (1U << static_cast<uint32_t>(b - 'a'))) != 0;
+}
+
+bool PinyinCorrectionProfile::isNeighbor(char a, char b) const {
+    FCITX_D();
+    if (a < 'a' || a > 'z' || b < 'a' || b > 'z') {
+        return false;
+    }
+    return (d->allNeighborMask_[static_cast<size_t>(a - 'a')] &
+            (1U << static_cast<uint32_t>(b - 'a'))) != 0;
+}
+
+bool PinyinCorrectionProfile::isSmart() const {
+    FCITX_D();
+    return d->isSmart_;
+}
+
 } // namespace libime

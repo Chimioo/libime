@@ -7,6 +7,7 @@
 #define _FCITX_LIBIME_PINYIN_PINYINDECODER_H_
 
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <libime/core/decoder.h>
@@ -15,9 +16,12 @@
 #include <libime/core/segmentgraph.h>
 #include <libime/pinyin/libimepinyin_export.h>
 #include <libime/pinyin/pinyindictionary.h>
+#include <libime/pinyin/pinyinpersonalprofile.h>
+#include <libime/pinyin/pinyintap.h>
 
 namespace libime {
 
+class PinyinIME;
 class PinyinLatticeNodePrivate;
 
 class LIBIMEPINYIN_EXPORT PinyinLatticeNode : public LatticeNode {
@@ -29,7 +33,11 @@ public:
 
     const std::string &encodedPinyin() const;
     bool isCorrection() const;
+    bool isSoftPhonology() const;
     bool anyCorrectionOnPath() const;
+    float corrCost() const;
+    float latticePersonalBoost() const;
+    std::span<const PinyinCorrectionOp> correctionOps() const;
 
 private:
     std::unique_ptr<PinyinLatticeNodePrivate> d_ptr;
@@ -40,6 +48,8 @@ public:
     PinyinDecoder(const PinyinDictionary *dict, const LanguageModelBase *model)
         : Decoder(dict, model) {}
 
+    void setIME(const PinyinIME *ime) { ime_ = ime; }
+
 protected:
     LatticeNode *createLatticeNodeImpl(const SegmentGraphBase &graph,
                                        const LanguageModelBase *model,
@@ -48,6 +58,14 @@ protected:
                                        const State &state, float cost,
                                        std::unique_ptr<LatticeNodeData> data,
                                        bool onlyPath) const override;
+
+    bool isExactNode(const LatticeNode *node) const override;
+    bool hasTransitionBonus() const override;
+    float transitionBonus(const LatticeNode *prev,
+                          const LatticeNode *cur) const override;
+
+private:
+    const PinyinIME *ime_ = nullptr;
 };
 } // namespace libime
 

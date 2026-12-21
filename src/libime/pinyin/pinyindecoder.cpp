@@ -13,6 +13,8 @@
 #include "libime/core/lattice.h"
 #include "libime/core/segmentgraph.h"
 #include "pinyindecoder_p.h"
+#include "pinyinime.h"
+#include "pinyinpersonalprofile.h"
 
 namespace libime {
 
@@ -40,6 +42,13 @@ bool PinyinLatticeNode::isCorrection() const {
     return d_ptr->isCorrection_;
 }
 
+bool PinyinLatticeNode::isSoftPhonology() const {
+    if (!d_ptr) {
+        return false;
+    }
+    return d_ptr->isSoftPhonology_;
+}
+
 bool PinyinLatticeNode::anyCorrectionOnPath() const {
     const auto *pivot = this;
     while (pivot) {
@@ -49,6 +58,28 @@ bool PinyinLatticeNode::anyCorrectionOnPath() const {
         pivot = static_cast<PinyinLatticeNode *>(pivot->prev());
     }
     return false;
+}
+
+float PinyinLatticeNode::corrCost() const {
+    if (!d_ptr) {
+        return 0.0F;
+    }
+    return d_ptr->corrCost_;
+}
+
+float PinyinLatticeNode::latticePersonalBoost() const {
+    if (!d_ptr) {
+        return 0.0F;
+    }
+    return d_ptr->latticePersonalBoost_;
+}
+
+std::span<const PinyinCorrectionOp> PinyinLatticeNode::correctionOps() const {
+    if (!d_ptr || d_ptr->opCount_ == 0) {
+        return {};
+    }
+    return {d_ptr->ops_.data(),
+            std::min<size_t>(d_ptr->opCount_, d_ptr->ops_.size())};
 }
 
 LatticeNode *PinyinDecoder::createLatticeNodeImpl(
@@ -67,7 +98,49 @@ LatticeNode *PinyinDecoder::createLatticeNodeImpl(
         }
     }
 
+    // Continuous spatial + key-op correction costs are already computed ONCE
+    // per segment edge in PinyinDictionary; here we inject encoded-pinyin
+    // preference + word-level Mio-HBT UserTwin + L0 ephemeral entity rescue
+    // directly into the lattice so multi-word sentences rescue homophones too.
+    if (ime_ && pinyinData && !word.empty() &&
+        ime_->adaptiveCandidateLearning() &&
+        !pinyinData->encodedPinyin_.empty()) {
+        const float nodeBoost = ime_->personalProfile().scoreNodeLatticeBoost(
+            pinyinData->encodedPinyin_, word);
+        pinyinData->latticePersonalBoost_ = nodeBoost;
+        cost += nodeBoost;
+    }
+
     return new PinyinLatticeNode(word, idx, std::move(path), state, cost,
                                  std::move(pinyinData));
+}
+
+bool PinyinDecoder::isExactNode(const LatticeNode *node) const {
+    return !static_cast<const PinyinLatticeNode *>(node)->anyCorrectionOnPath();
+}
+
+bool PinyinDecoder::hasTransitionBonus() const {
+    return ime_ && ime_->adaptiveCandidateLearning() &&
+           ime_->personalProfile().hasEncodedContextualPrefs();
+}
+
+float PinyinDecoder::transitionBonus(const LatticeNode *prev,
+                                     const LatticeNode *cur) const {
+    if (!ime_ || !prev || !cur || !cur->to() || cur->word().empty() ||
+        !ime_->adaptiveCandidateLearning()) {
+        return 0.0F;
+    }
+    const auto &pyCur = cur->as<PinyinLatticeNode>();
+    if (pyCur.encodedPinyin().empty()) {
+        return 0.0F;
+    }
+    const auto &profile = ime_->personalProfile();
+    const std::string_view prevWord =
+        prev->word().empty() ? profile.batchLeadingPrevWord() : prev->word();
+    if (prevWord.empty()) {
+        return 0.0F;
+    }
+    return profile.scoreNodeContextualEncoded(prevWord, pyCur.encodedPinyin(),
+                                              cur->word());
 }
 } // namespace libime

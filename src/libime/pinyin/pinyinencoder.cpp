@@ -30,6 +30,8 @@
 #include "pinyincorrectionprofile.h"
 #include "pinyindata.h"
 #include "pinyindata_p.h"
+#include "pinyinpersonalprofile.h"
+#include "pinyinsyllablefst.h"
 #include "shuangpinprofile.h"
 
 namespace libime {
@@ -147,23 +149,67 @@ bool hasMatchInMap(const PinyinMap &map, std::string_view range,
     return false;
 }
 
+namespace {
+
+constexpr PinyinFuzzyFlags kSmartCorrectionFlagsMask{
+    PinyinFuzzyFlag::SmartCorrection,
+    PinyinFuzzyFlag::SmartCorrectionFar,
+    PinyinFuzzyFlag::SmartCorrectionAmbiguous,
+    PinyinFuzzyFlag::SmartCorrectionSwap,
+    PinyinFuzzyFlag::SmartCorrectionInsert,
+    PinyinFuzzyFlag::SmartCorrectionOmit,
+    PinyinFuzzyFlag::SmartCorrectionOmitInitialAmbiguous};
+
+const PinyinFuzzyFlags kAllCorrectionFlagsMask =
+    kSmartCorrectionFlagsMask | PinyinFuzzyFlag::Correction;
+
+int smartFlagRank(PinyinFuzzyFlags f) {
+    int r = 0;
+    if (f.test(PinyinFuzzyFlag::Correction)) {
+        r += 10;
+    }
+    if (f.test(PinyinFuzzyFlag::SmartCorrection)) {
+        r += 6;
+    }
+    if (f.test(PinyinFuzzyFlag::SmartCorrectionSwap)) {
+        r += f.test(PinyinFuzzyFlag::SmartCorrectionAmbiguous) ? 9 : 6;
+    } else if (f.test(PinyinFuzzyFlag::SmartCorrectionOmit)) {
+        r += f.test(PinyinFuzzyFlag::SmartCorrectionAmbiguous) ? 11 : 9;
+    } else if (f.test(PinyinFuzzyFlag::SmartCorrectionAmbiguous)) {
+        r += 8;
+    }
+    if (f.test(PinyinFuzzyFlag::SmartCorrectionInsert)) {
+        r += 12;
+    }
+    if (f.test(PinyinFuzzyFlag::SmartCorrectionFar)) {
+        r += 9;
+    }
+    if (f.test(PinyinFuzzyFlag::SmartCorrectionOmitInitialAmbiguous)) {
+        r += 11;
+    }
+    if (f.test(PinyinFuzzyFlag::AdvancedTypo)) {
+        r += 5;
+    }
+    if (f.testAny(PinyinFuzzyFlags{PinyinFuzzyFlag::CommonTypo,
+                                   PinyinFuzzyFlag::PartialFinal})) {
+        r += 1;
+    }
+    return r;
+}
+
+} // namespace
+
 template <typename Iter>
 LongestMatchResult longestMatch(Iter iter, Iter end, PinyinFuzzyFlags flags,
                                 const PinyinMap &map) {
     if ((*iter == 'i' || *iter == 'u' || *iter == 'v') &&
-        !flags.testAny(PinyinFuzzyFlags{PinyinFuzzyFlag::Correction,
-                                        PinyinFuzzyFlag::SmartCorrection,
-                                        PinyinFuzzyFlag::SmartCorrectionFar,
-                                        PinyinFuzzyFlag::Letter})) {
+        !flags.testAny(kAllCorrectionFlagsMask | PinyinFuzzyFlag::Letter)) {
         return {.valid = false,
                 .match = std::string_view(&*iter, std::distance(iter, end)),
                 .isCompletePinyin = false};
     }
     const int effectiveMaxLen =
-        flags.testAny(PinyinFuzzyFlags{PinyinFuzzyFlag::SmartCorrection,
-                                       PinyinFuzzyFlag::SmartCorrectionFar})
-            ? 7
-            : maxPinyinLength;
+        flags.testAny(kSmartCorrectionFlagsMask) ? 7 : maxPinyinLength;
     if (std::distance(iter, end) > effectiveMaxLen) {
         end = iter + effectiveMaxLen;
     }
@@ -197,234 +243,178 @@ std::string PinyinSyllable::toString() const {
 }
 SegmentGraph PinyinEncoder::parseUserPinyin(std::string userPinyin,
                                             PinyinFuzzyFlags flags) {
-    return parseUserPinyin(std::move(userPinyin), nullptr, flags);
+    return parseUserPinyin(std::move(userPinyin), nullptr, flags, {});
 }
 
 SegmentGraph
 PinyinEncoder::parseUserPinyin(std::string userPinyin,
                                const PinyinCorrectionProfile *profile,
                                PinyinFuzzyFlags flags) {
+    return parseUserPinyin(std::move(userPinyin), profile, flags, {});
+}
+
+SegmentGraph
+PinyinEncoder::parseUserPinyin(std::string userPinyin,
+                               const PinyinCorrectionProfile *profile,
+                               PinyinFuzzyFlags flags,
+                               std::span<const PinyinTapHint> tapHints,
+                               const PinyinPersonalProfile *personal) {
+    if (profile && profile->isSmart() &&
+        flags.testAny(kAllCorrectionFlagsMask)) {
+        return buildSmartPhoneticGraph(std::move(userPinyin), profile, flags,
+                                       tapHints, personal,
+                                       /*adaptiveCorrLearn=*/false, nullptr);
+    }
+
     SegmentGraph result{std::move(userPinyin)};
     auto pinyin = result.data();
     const auto end = pinyin.end();
 
     if (!profile) {
-        flags = flags.unset(PinyinFuzzyFlag::Correction)
-                    .unset(PinyinFuzzyFlag::SmartCorrection)
-                    .unset(PinyinFuzzyFlag::SmartCorrectionFar);
-    } else if (flags.test(PinyinFuzzyFlag::Correction)) {
-        // Old configs only enable Correction. Smart entries use separate
-        // flags, enable them together to avoid config migration.
-        flags |= PinyinFuzzyFlags{PinyinFuzzyFlag::SmartCorrection,
-                                 PinyinFuzzyFlag::SmartCorrectionFar};
+        flags = flags.unset(kAllCorrectionFlagsMask);
     }
-    std::vector<PinyinFuzzyFlags> flagsToTry = {flags};
-    if (flags.testAny(PinyinFuzzyFlags{PinyinFuzzyFlag::Correction,
-                                       PinyinFuzzyFlag::SmartCorrection,
-                                       PinyinFuzzyFlag::SmartCorrectionFar})) {
-        flagsToTry.push_back(flags.unset(PinyinFuzzyFlag::Correction)
-                                 .unset(PinyinFuzzyFlag::SmartCorrection)
-                                 .unset(PinyinFuzzyFlag::SmartCorrectionFar));
+
+    const auto flagsWithoutCorrection = flags.unset(kAllCorrectionFlagsMask);
+
+    std::vector<PinyinFuzzyFlags> flagsToTry;
+    flagsToTry.push_back(flags);
+    if (flags.testAny(kAllCorrectionFlagsMask)) {
+        flagsToTry.push_back(flagsWithoutCorrection);
     }
     if (flags.test(PinyinFuzzyFlag::AdvancedTypo)) {
-        flagsToTry.push_back(flags.unset(PinyinFuzzyFlag::AdvancedTypo)
-                                 .unset(PinyinFuzzyFlag::Correction)
-                                 .unset(PinyinFuzzyFlag::SmartCorrection)
-                                 .unset(PinyinFuzzyFlag::SmartCorrectionFar));
+        flagsToTry.push_back(
+            flagsWithoutCorrection.unset(PinyinFuzzyFlag::AdvancedTypo));
     }
 
     const auto &pinyinMap = profile ? profile->pinyinMap() : getPinyinMapV2();
 
-    std::priority_queue<size_t, std::vector<size_t>, std::greater<>> q;
-    q.push(0);
-    while (!q.empty()) {
-        size_t top;
-        do {
-            top = q.top();
-            q.pop();
-        } while (!q.empty() && q.top() == top);
-        if (top >= pinyin.size()) {
-            continue;
-        }
-        auto iter = std::next(pinyin.begin(), top);
-        if (*iter == '\'') {
-            while (iter != pinyin.end() && *iter == '\'') {
-                iter++;
+    auto expandExactFrom = [&](std::priority_queue<size_t, std::vector<size_t>,
+                                                   std::greater<>> &q) {
+        while (!q.empty()) {
+            size_t top;
+            do {
+                top = q.top();
+                q.pop();
+            } while (!q.empty() && q.top() == top);
+            if (top >= pinyin.size()) {
+                continue;
             }
-            auto next = std::distance(pinyin.begin(), iter);
-            result.addNext(top, next);
-            if (static_cast<size_t>(next) < pinyin.size()) {
-                q.push(next);
+            auto iter = std::next(pinyin.begin(), top);
+            if (*iter == '\'') {
+                while (iter != pinyin.end() && *iter == '\'') {
+                    iter++;
+                }
+                auto next = std::distance(pinyin.begin(), iter);
+                result.addNext(top, next);
+                if (static_cast<size_t>(next) < pinyin.size()) {
+                    q.push(next);
+                }
+                continue;
             }
-            continue;
-        }
-        if (fcitx::charutils::isupper(*iter)) {
-            result.addNext(top, top + 1);
-            q.push(top + 1);
-            continue;
-        }
-        for (const auto fuzzyFlags : flagsToTry) {
-            auto [valid, str, isCompletePinyin] =
-                longestMatch(iter, end, fuzzyFlags, pinyinMap);
+            if (fcitx::charutils::isupper(*iter)) {
+                result.addNext(top, top + 1);
+                q.push(top + 1);
+                continue;
+            }
+            for (const auto fuzzyFlags : flagsToTry) {
+                auto [valid, str, isCompletePinyin] =
+                    longestMatch(iter, end, fuzzyFlags, pinyinMap);
 
-            // it's not complete a pinyin, no need to try
-            if (!valid || !isCompletePinyin) {
-                result.addNext(top, top + str.size());
-                q.push(top + str.size());
-            } else {
-                // check fuzzy seg
-                // pinyin may end with aegimnoruv(h)
-                // and may start with abcdefghjklmnopqrstwxyz.
-                // the intersection is aegmnor(h), while for m, it only 'm',
-                // so don't consider it also, make sure current pinyin does
-                // not end with a separator, other wise, jin'an may be
-                // parsed into ji'n because, nextMatch is starts with "'".
-                std::array<size_t, 2> nextSize;
-                size_t nNextSize = 0;
-                // Check if we can do fuzzy segement, e.g.
-                // zhuni -> zhu ni
-                if (str.size() > 1 && top + str.size() < pinyin.size() &&
-                    pinyin[top + str.size()] != '\'' &&
-                    (str.back() == 'a' || str.back() == 'e' ||
-                     str.back() == 'g' || str.back() == 'n' ||
-                     str.back() == 'o' || str.back() == 'r' ||
-                     str.back() == 'h' ||
-                     fuzzyFlags.test(PinyinFuzzyFlag::Correction)) &&
-                    hasMatchInMap(pinyinMap, str.substr(0, str.size() - 1),
-                                  fuzzyFlags)) {
-                    // str[0:-1] is also a full pinyin, check next pinyin
-                    auto nextMatch = longestMatch(iter + str.size(), end,
-                                                  fuzzyFlags, pinyinMap);
-                    auto nextMatchAlt = longestMatch(iter + str.size() - 1, end,
-                                                     fuzzyFlags, pinyinMap);
-                    auto matchSizeAlt =
-                        str.size() - 1 + nextMatchAlt.match.size();
+                // it's not complete a pinyin, no need to try
+                if (!valid || !isCompletePinyin) {
+                    result.addNext(top, top + str.size());
+                    q.push(top + str.size());
+                } else {
+                    // check fuzzy seg
+                    std::array<size_t, 2> nextSize;
+                    size_t nNextSize = 0;
+                    if (str.size() > 1 && top + str.size() < pinyin.size() &&
+                        pinyin[top + str.size()] != '\'' &&
+                        (str.back() == 'a' || str.back() == 'e' ||
+                         str.back() == 'g' || str.back() == 'n' ||
+                         str.back() == 'o' || str.back() == 'r' ||
+                         str.back() == 'h' ||
+                         fuzzyFlags.test(PinyinFuzzyFlag::Correction)) &&
+                        hasMatchInMap(pinyinMap, str.substr(0, str.size() - 1),
+                                      fuzzyFlags)) {
+                        auto nextMatch = longestMatch(iter + str.size(), end,
+                                                      fuzzyFlags, pinyinMap);
+                        auto nextMatchAlt = longestMatch(
+                            iter + str.size() - 1, end, fuzzyFlags, pinyinMap);
+                        auto matchSizeAlt =
+                            str.size() - 1 + nextMatchAlt.match.size();
 
-                    // comparator is (validPinyin, whole size>= lhs pinyin,
-                    // isCompletePinyin) validPinyin means it's at least
-                    // some pinyin, instead of things startsWith i,u,v.
-                    // Since longestMatch will now treat string startsWith
-                    // iuv a whole segment, we need to compare validity
-                    // before the length. If whole size is equal to lhs
-                    // pinyin, then it should be handled by inner segement
-                    // flag.
-                    std::tuple<bool, bool, bool> compare(
-                        nextMatch.valid, true, nextMatch.isCompletePinyin);
-                    std::tuple<bool, bool, bool> compareAlt(
-                        nextMatchAlt.valid, matchSizeAlt > str.size(),
-                        nextMatchAlt.isCompletePinyin);
+                        std::tuple<bool, bool, bool> compare(
+                            nextMatch.valid, true, nextMatch.isCompletePinyin);
+                        std::tuple<bool, bool, bool> compareAlt(
+                            nextMatchAlt.valid, matchSizeAlt > str.size(),
+                            nextMatchAlt.isCompletePinyin);
 
-                    if (compare >= compareAlt) {
+                        if (compare >= compareAlt) {
+                            result.addNext(top, top + str.size());
+                            q.push(top + str.size());
+                            nextSize[nNextSize++] = str.size();
+                        }
+                        if (compare <= compareAlt) {
+                            result.addNext(top, top + str.size() - 1);
+                            q.push(top + str.size() - 1);
+                            if (nNextSize < nextSize.size()) {
+                                nextSize[nNextSize++] = str.size() - 1;
+                            }
+                        }
+                    } else {
                         result.addNext(top, top + str.size());
                         q.push(top + str.size());
                         nextSize[nNextSize++] = str.size();
                     }
-                    if (compare <= compareAlt) {
-                        result.addNext(top, top + str.size() - 1);
-                        q.push(top + str.size() - 1);
-                        nextSize[nNextSize++] = str.size() - 1;
-                    }
-                } else {
-                    result.addNext(top, top + str.size());
-                    q.push(top + str.size());
-                    nextSize[nNextSize++] = str.size();
-                }
 
-                for (size_t i = 0; i < nNextSize; i++) {
-                    auto nextPinyin = str.substr(0, nextSize[i]);
-                    if (nextPinyin == "din" || nextPinyin == "bon" ||
-                        nextPinyin == "won") {
-                        result.addNext(top, top + 2);
-                        result.addNext(top + 2, top + 3);
-                    } else if (nextPinyin == "bong" || nextPinyin == "wong") {
-                        // Do a split like {b,w}o n g
-                        result.addNext(top, top + 2);
-                        result.addNext(top + 2, top + 4);
-                        result.addNext(top + 2, top + 3);
-                        // Skip top+3 -> top+4, in case g can have a better
-                        q.push(top + 3);
-                    } else if ((nextPinyin.size() >= 4 &&
-                                fuzzyFlags.test(PinyinFuzzyFlag::Inner)) ||
-                               (nextPinyin.size() == 3 &&
-                                flags.test(PinyinFuzzyFlag::InnerShort))) {
-                        const auto &innerSegments = getInnerSegmentV2();
-                        auto iter = innerSegments.find(nextPinyin);
-                        if (iter != innerSegments.end()) {
-                            for (const auto &innerSeg : iter->second) {
-                                result.addNext(top,
-                                               top + innerSeg.first.size());
-                                // Skip "n", in case n can have a better match.
-                                if (innerSeg.second == "n") {
-                                    q.push(top + innerSeg.first.size());
-                                } else {
-                                    result.addNext(top + innerSeg.first.size(),
-                                                   top + nextSize[i]);
-                                }
-                            }
-                        } else if (fuzzyFlags.testAny(PinyinFuzzyFlags{
-                                       PinyinFuzzyFlag::SmartCorrection,
-                                       PinyinFuzzyFlag::SmartCorrectionFar})) {
-                            const PinyinFuzzyFlags excluded{
-                                PinyinFuzzyFlag::CommonTypo,
-                                PinyinFuzzyFlag::AdvancedTypo,
-                                PinyinFuzzyFlag::PartialFinal,
-                                PinyinFuzzyFlag::Correction,
-                                PinyinFuzzyFlag::SmartCorrection,
-                                PinyinFuzzyFlag::SmartCorrectionFar};
-                            for (size_t splitLen : {size_t{2}, size_t{3}}) {
-                                if (splitLen + 2 > nextPinyin.size()) {
-                                    continue;
-                                }
-                                auto prefix = nextPinyin.substr(0, splitLen);
-                                auto suffix = nextPinyin.substr(splitLen);
-                                if (suffix == "m" || suffix == "n" ||
-                                    suffix == "r") {
-                                    continue;
-                                }
-                                auto pRange = pinyinMap.equal_range(prefix);
-                                bool prefixExact = false;
-                                for (const auto &item : std::ranges::subrange(
-                                         pRange.first, pRange.second)) {
-                                    if (flags.test(item.flags()) &&
-                                        !item.flags().testAny(excluded)) {
-                                        prefixExact = true;
-                                        break;
+                    for (size_t i = 0; i < nNextSize; i++) {
+                        auto nextPinyin = str.substr(0, nextSize[i]);
+                        if (nextPinyin == "din" || nextPinyin == "bon" ||
+                            nextPinyin == "won") {
+                            result.addNext(top, top + 2);
+                            result.addNext(top + 2, top + 3);
+                        } else if (nextPinyin == "bong" ||
+                                   nextPinyin == "wong") {
+                            result.addNext(top, top + 2);
+                            result.addNext(top + 2, top + 4);
+                            result.addNext(top + 2, top + 3);
+                            q.push(top + 3);
+                        } else if ((nextPinyin.size() >= 4 &&
+                                    fuzzyFlags.test(PinyinFuzzyFlag::Inner)) ||
+                                   (nextPinyin.size() == 3 &&
+                                    flags.test(PinyinFuzzyFlag::InnerShort))) {
+                            const auto &innerSegments = getInnerSegmentV2();
+                            auto innerIter = innerSegments.find(nextPinyin);
+                            if (innerIter != innerSegments.end()) {
+                                for (const auto &innerSeg : innerIter->second) {
+                                    result.addNext(top,
+                                                   top + innerSeg.first.size());
+                                    if (innerSeg.second == "n") {
+                                        q.push(top + innerSeg.first.size());
+                                    } else {
+                                        result.addNext(
+                                            top + innerSeg.first.size(),
+                                            top + nextSize[i]);
                                     }
                                 }
-                                if (!prefixExact) {
-                                    continue;
-                                }
-                                auto sRange = pinyinMap.equal_range(suffix);
-                                bool suffixZeroInitial = false;
-                                for (const auto &item : std::ranges::subrange(
-                                         sRange.first, sRange.second)) {
-                                    if (fuzzyFlags.test(item.flags()) &&
-                                        item.initial() ==
-                                            PinyinInitial::Zero) {
-                                        suffixZeroInitial = true;
-                                        break;
-                                    }
-                                }
-                                if (suffixZeroInitial) {
-                                    result.addNext(top, top + splitLen);
-                                    result.addNext(top + splitLen,
-                                                   top + nextSize[i]);
-                                }
                             }
+                        } else if (nextPinyin.size() == 2 &&
+                                   flags.test(PinyinFuzzyFlag::InnerShort) &&
+                                   nextPinyin == "ng") {
+                            result.addNext(top, top + 1);
+                            result.addNext(top + 1, top + 2);
                         }
-                    } else if (nextPinyin.size() == 2 &&
-                               flags.test(PinyinFuzzyFlag::InnerShort) &&
-                               nextPinyin == "ng") {
-                        // Handle ng -> n'g, the condition is so simple so
-                        // we don't make it go through the inner segment
-                        // lookup.
-                        result.addNext(top, top + 1);
-                        result.addNext(top + 1, top + 2);
                     }
                 }
             }
         }
-    }
+    };
+
+    std::priority_queue<size_t, std::vector<size_t>, std::greater<>> q;
+    q.push(0);
+    expandExactFrom(q);
+
     return result;
 }
 
@@ -818,28 +808,7 @@ void getFuzzy(FuzzyPinyinSyllables<FuzzyValue> &syls, PinyinSyllable syl,
                     finals.emplace_back(final, newFlags);
                 } else if constexpr (std::is_same_v<decltype(newFlags),
                                                     PinyinFuzzyFlags>) {
-                    auto flagRank = [](PinyinFuzzyFlags f) -> int {
-                        int r = 0;
-                        if (f.test(PinyinFuzzyFlag::Correction)) {
-                            r += 10;
-                        }
-                        if (f.test(PinyinFuzzyFlag::SmartCorrection)) {
-                            r += 6;
-                        }
-                        if (f.test(PinyinFuzzyFlag::SmartCorrectionFar)) {
-                            r += 9;
-                        }
-                        if (f.test(PinyinFuzzyFlag::AdvancedTypo)) {
-                            r += 5;
-                        }
-                        if (f.testAny(PinyinFuzzyFlags{
-                                PinyinFuzzyFlag::CommonTypo,
-                                PinyinFuzzyFlag::PartialFinal})) {
-                            r += 1;
-                        }
-                        return r;
-                    };
-                    if (flagRank(newFlags) < flagRank(found->second)) {
+                    if (smartFlagRank(newFlags) < smartFlagRank(found->second)) {
                         found->second = newFlags;
                     }
                 }
@@ -934,16 +903,40 @@ PinyinEncoder::stringToSyllablesWithFuzzyFlags(
     PinyinFuzzyFlags flags) {
     auto identity = [](const PinyinFuzzyFlags &flags) { return flags; };
     if (profile && flags.test(PinyinFuzzyFlag::Correction)) {
-        flags |= PinyinFuzzyFlags{PinyinFuzzyFlag::SmartCorrection,
-                                 PinyinFuzzyFlag::SmartCorrectionFar};
+        flags |= kSmartCorrectionFlagsMask;
     }
     if (!profile) {
-        flags = flags.unset(PinyinFuzzyFlag::SmartCorrection)
-                    .unset(PinyinFuzzyFlag::SmartCorrectionFar);
+        flags = flags.unset(kSmartCorrectionFlagsMask);
     }
-    return stringToSyllablesImpl<PinyinFuzzyFlags>(
+    auto result = stringToSyllablesImpl<PinyinFuzzyFlags>(
         pinyinView, profile ? profile->pinyinMap() : getPinyinMapV2(), flags,
         identity);
+    if (profile && profile->isSmart() && flags.testAny(kSmartCorrectionFlagsMask) &&
+        pinyinView != "m" && pinyinView != "n" && pinyinView != "r") {
+        const auto smartEntries = profile->smartTypoEntries(pinyinView);
+        if (!smartEntries.empty()) {
+            // Remove placeholder Invalid entry if we are about to add valid smart matches.
+            const bool hadOnlyInvalid =
+                result.size() == 1 &&
+                result[0].first == PinyinInitial::Invalid;
+            bool addedAny = false;
+            for (const auto &entry : smartEntries) {
+                if (!flags.test(entry.flags)) {
+                    continue;
+                }
+                if (hadOnlyInvalid && !addedAny) {
+                    result.clear();
+                }
+                addedAny = true;
+                getFuzzy(result, {entry.initial, entry.final}, flags,
+                         /*isSp=*/false,
+                         [entryFlags = entry.flags](PinyinFuzzyFlags f) {
+                             return entryFlags | f;
+                         });
+            }
+        }
+    }
+    return result;
 }
 
 namespace {

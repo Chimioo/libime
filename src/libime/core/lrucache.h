@@ -26,7 +26,7 @@ public:
         boost::unordered_map<K, std::pair<V, typename std::list<K>::iterator>,
                              H>;
 
-    LRUCache(size_t sz = 80) : sz_(sz) {}
+    LRUCache(size_t sz = 256) : sz_(sz) {}
 
     size_t size() const { return dict_.size(); }
 

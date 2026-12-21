@@ -15,6 +15,14 @@ constexpr int PINYIN_CORRECTION_FUZZY_FACTOR = 10;
 // multi-error corrections stay penalized enough for exact matches to win.
 constexpr int PINYIN_SMART_CORRECTION_CLOSE_FACTOR = 6;
 constexpr int PINYIN_SMART_CORRECTION_FAR_FACTOR = 9;
+// Swapping into another valid complete pinyin syllable (e.g. zhu -> zhi)
+// carries a higher penalty than invalid-spelling typos so exact syllables
+// are not overwhelmed by high-frequency neighbor syllables.
+constexpr int PINYIN_SMART_CORRECTION_AMBIGUOUS_FACTOR = 8;
+constexpr int PINYIN_SMART_CORRECTION_SWAP_FACTOR = 6;
+constexpr int PINYIN_SMART_CORRECTION_INSERT_FACTOR = 12;
+constexpr int PINYIN_SMART_CORRECTION_OMIT_FACTOR = 9;
+constexpr int PINYIN_SMART_CORRECTION_OMIT_INITIAL_AMBIGUOUS_FACTOR = 11;
 } // namespace libime
 
 #endif // _FCITX_LIBIME_PINYIN_CONSTANTS_H_

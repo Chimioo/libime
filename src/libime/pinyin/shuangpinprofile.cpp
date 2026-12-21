@@ -17,6 +17,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <fcitx-utils/charutils.h>
@@ -316,6 +317,16 @@ public:
 
         if (correctionProfile != nullptr) {
             const auto &correctionMap = correctionProfile->correctionMap();
+            const bool isSmart = correctionProfile->isSmart();
+            std::unordered_set<std::string> exactSpInputs;
+            if (isSmart) {
+                exactSpInputs.reserve(spTable_.size());
+                for (const auto &[input, pys] : spTable_) {
+                    if (input.size() == 2) {
+                        exactSpInputs.insert(input);
+                    }
+                }
+            }
             for (const auto &[input, pys] : spTable_) {
                 // Only apply correction on full shuangpin.
                 if (input.size() < 2) {
@@ -330,12 +341,43 @@ public:
                     std::string newInput = input;
                     for (auto sub : swap->second) {
                         newInput[i] = sub;
+                        PinyinFuzzyFlags corrFlag = PinyinFuzzyFlag::Correction;
+                        if (isSmart) {
+                            if (exactSpInputs.contains(newInput)) {
+                                corrFlag =
+                                    PinyinFuzzyFlag::SmartCorrectionAmbiguous;
+                            } else if (correctionProfile->isCloseNeighbor(chr,
+                                                                          sub)) {
+                                corrFlag = PinyinFuzzyFlag::SmartCorrection;
+                            } else {
+                                corrFlag = PinyinFuzzyFlag::SmartCorrectionFar;
+                            }
+                        }
                         for (const auto &x : pys) {
-                            newEntries.emplace_back(
-                                newInput, x.first,
-                                x.second | PinyinFuzzyFlag::Correction);
+                            if (x.second.test(PinyinFuzzyFlag::CommonTypo) ||
+                                x.second.test(PinyinFuzzyFlag::AdvancedTypo)) {
+                                continue;
+                            }
+                            newEntries.emplace_back(newInput, x.first,
+                                                    x.second | corrFlag);
                         }
                         newInput[i] = chr;
+                    }
+                }
+                if (isSmart && input.size() == 2 && input[0] != input[1]) {
+                    std::string swapped{input[1], input[0]};
+                    PinyinFuzzyFlags swapFlag =
+                        PinyinFuzzyFlag::SmartCorrectionSwap;
+                    if (exactSpInputs.contains(swapped)) {
+                        swapFlag |= PinyinFuzzyFlag::SmartCorrectionAmbiguous;
+                    }
+                    for (const auto &x : pys) {
+                        if (x.second.test(PinyinFuzzyFlag::CommonTypo) ||
+                            x.second.test(PinyinFuzzyFlag::AdvancedTypo)) {
+                            continue;
+                        }
+                        newEntries.emplace_back(swapped, x.first,
+                                                x.second | swapFlag);
                     }
                 }
             }

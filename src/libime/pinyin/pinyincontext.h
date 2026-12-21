@@ -19,6 +19,8 @@
 #include <libime/core/languagemodel.h>
 #include <libime/core/lattice.h>
 #include <libime/pinyin/libimepinyin_export.h>
+#include <libime/pinyin/pinyinpersonalprofile.h>
+#include <libime/pinyin/pinyintap.h>
 #include "libime/core/historybigram.h"
 
 namespace libime {
@@ -33,6 +35,9 @@ public:
 
     void setUseShuangpin(bool sp);
     bool useShuangpin() const;
+    void setSensitiveField(bool sensitive);
+    bool sensitiveField() const;
+    void clearBacktrackState();
 
     void erase(size_t from, size_t to) override;
     void setCursor(size_t pos) override;
@@ -76,6 +81,8 @@ public:
      */
     void selectCustom(size_t inputLength, std::string_view segment,
                       std::string_view encodedPinyin = "");
+    void selectPersonalPhrase(size_t inputLength, std::string_view word,
+                              std::string_view encodedPinyin, bool scoped = false);
 
     /// Whether the input is fully selected.
     bool selected() const;
@@ -185,6 +192,66 @@ public:
      * @return current context words with pinyin
      * @since 1.1.14
      */
+    struct DisplayRerankSnapshot {
+        bool valid = false;
+        bool rerankChangedTop = false;
+        std::vector<int> displayToCandidateIdx;
+        std::string displayedTopWord;
+        std::string displayedTopPinyin;
+        int displayedTopCandidateIdx = -1;
+    };
+
+    struct PartialLearnEntry {
+        std::string rawInput;
+        std::string targetPinyin;
+        std::string committedWord;
+        bool wasCorrection = false;
+        std::string prevWord;
+    };
+
+    struct LastLearnRecord {
+        std::vector<HistoryBigram::WordWithCode> sentence;
+        std::string rawInput;
+        std::string targetPinyin;
+        std::string committedWord;
+        std::string prevContextWord;
+        std::string prev2ContextWord;
+        bool wasCorrection = false;
+        std::vector<PinyinCorrectionOp> correctionOps;
+        std::vector<PartialLearnEntry> partials;
+        std::vector<PinyinTapHint> tapHints;
+        std::string appId;
+        InputRole inputRole = InputRole::General;
+        int displayedRank = 0;
+        bool wasStagingCandidate = false;
+        bool scopedRecall = false;
+        bool addedToUserDict = false;
+        std::string stagingPinyin;
+        std::string stagingWord;
+        std::string addedUserDictPinyin;
+        std::string addedUserDictWord;
+        std::string backtrackFailedRaw;
+        bool valid = false;
+    };
+
+    bool typeWithTapHint(std::string_view s, const PinyinTapHint &hint);
+    std::span<const PinyinTapHint> activeTapHints() const;
+    void seedBacktrackFailedRaw(std::string_view raw);
+    const LastLearnRecord &lastLearnRecord() const;
+    bool unlearnCommit(const LastLearnRecord &record);
+
+    void setDisplayRerankSnapshot(DisplayRerankSnapshot snapshot);
+    void clearDisplayRerankSnapshot();
+    /// Attach rich surrounding context & decision latency metadata right before
+    /// learn() so Mio-HBT captures full typed-slot context & hesitation.
+    void setPendingTwinMeta(std::string beforeText, float chooseLatencyMs,
+                            float selfInfo = 0.0F);
+    bool candidateIsCorrection(size_t idx) const;
+    bool candidateIsUserDict(size_t idx) const;
+    float candidatePersonalScore(size_t idx) const;
+    size_t candidateSelectLength(size_t idx) const;
+    float effectiveExactProtectMargin() const;
+
     std::vector<HistoryBigram::WordWithCode> contextWordsWithPinyin() const;
 
 protected:

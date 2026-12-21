@@ -67,9 +67,13 @@ size_t SegmentGraph::check(const SegmentGraph &graph) const {
         q;
 
     q.emplace(&start(), &graph.start());
+    std::unordered_set<const SegmentGraphNode *> visited;
     while (!q.empty()) {
         auto [old, now] = q.top();
         q.pop();
+        if (!visited.insert(old).second) {
+            continue;
+        }
         do {
             assert(old->index() == now->index());
             if (old->nextSize() != now->nextSize()) {
@@ -90,7 +94,9 @@ size_t SegmentGraph::check(const SegmentGraph &graph) const {
             for (auto t : boost::combine(old->nexts(), now->nexts())) {
                 nold = &boost::get<0>(t);
                 nnow = &boost::get<1>(t);
-                q.emplace(nold, nnow);
+                if (!visited.contains(nold)) {
+                    q.emplace(nold, nnow);
+                }
             }
         } while (0);
     }

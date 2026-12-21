@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -40,6 +41,7 @@ using WordWithCodeView = HistoryBigram::WordWithCodeView;
 
 constexpr uint32_t historyBinaryFormatMagic = 0x000fc315;
 constexpr uint32_t historyBinaryFormatVersion = 0x4;
+constexpr uint32_t scopedHistoryVersion = 0x5;
 constexpr char bigramSeparator = '\x01';
 constexpr char wordCodeSeparator = '\x02';
 
@@ -85,7 +87,10 @@ struct WeightedTrie {
 public:
     WeightedTrie() = default;
 
-    void clear() { trie_.clear(); }
+    void clear() {
+        trie_.clear();
+        weightedSize_ = 0;
+    }
 
     const TrieType &trie() const { return trie_; }
 
@@ -164,7 +169,11 @@ public:
                             }
                             std::string codeInTrie;
                             trie().suffix(codeInTrie, len, pos);
-                            if (codeInTrie.ends_with(next.second)) {
+                            if (codeInTrie.ends_with(next.second) &&
+                                (codeInTrie.size() == next.second.size() ||
+                                 codeInTrie[codeInTrie.size() -
+                                            next.second.size() - 1] ==
+                                     bigramSeparator)) {
                                 result += value;
                             }
                             return true;
@@ -223,9 +232,17 @@ public:
 
     void fillPredict(std::unordered_set<std::string> &words,
                      std::string_view word, size_t maxSize) const {
+        const size_t scanLimit =
+            maxSize > 0 ? std::max<size_t>(maxSize * 12, 192) : 0;
+        std::vector<std::pair<int32_t, std::string>> ranked;
+        if (maxSize > 0) {
+            ranked.reserve(std::min<size_t>(scanLimit, 192));
+        }
+        size_t scanned = 0;
         trie_.foreach(word,
-                      [this, &words, maxSize](TrieType::value_type, size_t len,
-                                              TrieType::position_type pos) {
+                      [this, &words, &ranked, maxSize, scanLimit,
+                       &scanned](TrieType::value_type val, size_t len,
+                                  TrieType::position_type pos) {
                           std::string buf;
                           trie().suffix(buf, len, pos);
                           auto separatorPos = buf.find(wordCodeSeparator);
@@ -236,9 +253,61 @@ public:
                           if (buf == "<s>" || buf == "</s>") {
                               return true;
                           }
-                          words.emplace(std::move(buf));
+                          if (maxSize == 0) {
+                              words.emplace(std::move(buf));
+                              return true;
+                          }
+                          ranked.emplace_back(val, std::move(buf));
+                          ++scanned;
+                          return scanned < scanLimit;
+                      });
+        if (maxSize == 0 || ranked.empty()) {
+            return;
+        }
+        const size_t remain = words.size() < maxSize ? (maxSize - words.size()) : 0;
+        if (remain == 0) {
+            return;
+        }
+        if (ranked.size() > remain) {
+            std::nth_element(
+                ranked.begin(), ranked.begin() + remain, ranked.end(),
+                [](const auto &lhs, const auto &rhs) {
+                    return lhs.first > rhs.first;
+                });
+            ranked.resize(remain);
+        }
+        for (auto &item : ranked) {
+            words.emplace(std::move(item.second));
+        }
+    }
 
-                          return maxSize <= 0 || words.size() < maxSize;
+    struct PredictAgg {
+        float weighted = 0.0F;
+        int32_t raw = 0;
+    };
+
+    void fillPredictWeighted(
+        std::unordered_map<std::string, PredictAgg> &scores,
+        std::string_view word, float poolWeight, size_t scanLimit) const {
+        size_t scanned = 0;
+        trie_.foreach(word,
+                      [this, &scores, poolWeight, scanLimit,
+                       &scanned](TrieType::value_type val, size_t len,
+                                  TrieType::position_type pos) {
+                          std::string buf;
+                          trie().suffix(buf, len, pos);
+                          auto separatorPos = buf.find(wordCodeSeparator);
+                          if (separatorPos != std::string::npos) {
+                              buf.erase(separatorPos);
+                          }
+                          if (buf == "<s>" || buf == "</s>") {
+                              return true;
+                          }
+                          auto &agg = scores[std::move(buf)];
+                          agg.weighted += static_cast<float>(val) * poolWeight;
+                          agg.raw += val;
+                          ++scanned;
+                          return scanLimit == 0 || scanned < scanLimit;
                       });
     }
 
@@ -430,6 +499,24 @@ public:
 
     size_t maxSize() const { return maxSize_; }
 
+    std::list<std::vector<WordWithCode>>
+    appendFrom(const HistoryBigramPool &other) {
+        std::list<std::vector<WordWithCode>> evicted;
+        for (const auto &sentence : other.recent_ | std::views::reverse) {
+            auto popped = add(sentence);
+            evicted.splice(evicted.end(), popped);
+        }
+        return evicted;
+    }
+
+    int32_t unigramWeightedSize() const { return unigram_.weightedSize(); }
+
+    void fillPredictWeighted(
+        std::unordered_map<std::string, WeightedTrie::PredictAgg> &scores,
+        std::string_view word, float poolWeight, size_t scanLimit) const {
+        bigram_.fillPredictWeighted(scores, word, poolWeight, scanLimit);
+    }
+
     size_t realSize() const { return recent_.size(); }
 
     void forget(std::string_view word, std::string_view code) {
@@ -459,7 +546,11 @@ public:
             return false;
         }
         auto &latestSentence = recent_.front();
-        if (latestSentence.size() < context.size() ||
+        // Bound appended mega-sentences so a continuous dictation/chat stream
+        // cannot monopolize a Pool-0 slot indefinitely.
+        constexpr size_t kMaxAppendedSentenceLen = 24;
+        if (latestSentence.size() >= kMaxAppendedSentenceLen ||
+            latestSentence.size() < context.size() ||
             !std::ranges::equal(
                 context,
                 std::views::drop(latestSentence,
@@ -479,6 +570,38 @@ public:
         return true;
     }
 
+    bool undoLatest(const std::vector<WordWithCode> &sentence) {
+        if (recent_.empty() || sentence.empty()) {
+            return false;
+        }
+        auto &latestSentence = recent_.front();
+        if (latestSentence.size() == sentence.size()) {
+            if (latestSentence != sentence) {
+                return false;
+            }
+            remove(latestSentence);
+            recent_.pop_front();
+            return true;
+        }
+        if (latestSentence.size() > sentence.size()) {
+            const size_t prefixSize = latestSentence.size() - sentence.size();
+            if (!std::ranges::equal(
+                    sentence, std::views::drop(latestSentence, prefixSize))) {
+                return false;
+            }
+            const int delta = 1;
+            decBigram(latestSentence.back(), {"</s>", ""}, delta);
+            for (size_t i = prefixSize; i < latestSentence.size(); ++i) {
+                unigram_.decFreq(latestSentence[i], delta);
+                decBigram(latestSentence[i - 1], latestSentence[i], delta);
+            }
+            latestSentence.resize(prefixSize);
+            incBigram(latestSentence.back(), {"</s>", ""}, delta);
+            return true;
+        }
+        return false;
+    }
+
 private:
     template <typename R>
     void remove(const R &sentence) {
@@ -491,6 +614,8 @@ private:
                 decBigram(*iter, *next, delta);
             }
         }
+        unigram_.decFreq({"<s>", ""}, delta);
+        unigram_.decFreq({"</s>", ""}, delta);
         decBigram({"<s>", ""}, sentence.front(), delta);
         decBigram(sentence.back(), {"</s>", ""}, delta);
     }
@@ -526,16 +651,25 @@ private:
 // And then we define alpha as p = 1 / (1 + alpha).
 class HistoryBigramPrivate {
 public:
-    void populateSentence(std::list<std::vector<WordWithCode>> popedSentence) {
-        for (size_t i = 1; !popedSentence.empty() && i < pools_.size(); i++) {
+    using Pools = std::vector<HistoryBigramPool>;
+
+    void populateSentenceIn(Pools &targetPools, size_t startPoolIdx,
+                            std::list<std::vector<WordWithCode>> popedSentence) {
+        for (size_t i = startPoolIdx;
+             !popedSentence.empty() && i < targetPools.size(); i++) {
             std::list<std::vector<WordWithCode>> nextSentences;
             while (!popedSentence.empty()) {
-                auto newPopedSentence = pools_[i].add(popedSentence.front());
+                auto newPopedSentence =
+                    targetPools[i].add(popedSentence.front());
                 popedSentence.pop_front();
                 nextSentences.splice(nextSentences.end(), newPopedSentence);
             }
             popedSentence = std::move(nextSentences);
         }
+    }
+
+    void populateSentence(std::list<std::vector<WordWithCode>> popedSentence) {
+        populateSentenceIn(pools_, 1, std::move(popedSentence));
     }
 
     float unigramFreq(WordWithCodeView word) const {
@@ -564,11 +698,39 @@ public:
         return size;
     }
 
+    float unigramMass() const {
+        float mass = 0.0F;
+        for (size_t i = 0; i < pools_.size(); i++) {
+            mass += static_cast<float>(pools_[i].unigramWeightedSize()) *
+                    poolWeight_[i];
+        }
+        return mass;
+    }
+
     // A log probabilty.
     float unknown_ =
         std::log10(DEFAULT_LANGUAGE_MODEL_UNKNOWN_PROBABILITY_PENALTY);
     bool useOnlyUnigram_ = false;
-    std::vector<HistoryBigramPool> pools_;
+    Pools pools_;
+    std::string activeScope_;
+    std::unordered_map<std::string, Pools> inactive_;
+
+    Pools &scope(const std::string &id) {
+        if (id == activeScope_) return pools_;
+        auto [it, added] = inactive_.try_emplace(id);
+        if (added) {
+            for (const auto &pool : pools_) {
+                it->second.emplace_back(pool.maxSize());
+            }
+        }
+        return it->second;
+    }
+
+    static bool empty(const Pools &pools) {
+        return std::ranges::all_of(pools, [](const auto &p) {
+            return p.realSize() == 0;
+        });
+    }
     std::vector<float> poolWeight_;
 };
 
@@ -593,6 +755,48 @@ HistoryBigram::HistoryBigram()
 }
 
 FCITX_DEFINE_DEFAULT_DTOR_AND_MOVE(HistoryBigram)
+
+const std::string &HistoryBigram::scope() const {
+    return d_ptr->activeScope_;
+}
+
+void HistoryBigram::setScope(const std::string &scope) {
+    FCITX_D();
+    if (scope == d->activeScope_) return;
+    auto next = std::move(d->scope(scope));
+    d->inactive_.erase(scope);
+    if (!d->empty(d->pools_)) {
+        d->inactive_.emplace(d->activeScope_, std::move(d->pools_));
+    }
+    d->pools_ = std::move(next);
+    d->activeScope_ = scope;
+}
+
+bool HistoryBigram::clearScope(const std::string &scope) {
+    FCITX_D();
+    if (scope.empty()) return false;
+    if (scope != d->activeScope_) return d->inactive_.erase(scope) != 0;
+    const bool changed = !d->empty(d->pools_);
+    for (auto &pool : d->pools_) pool.clear();
+    return changed;
+}
+
+void HistoryBigram::mergeScope(const std::string &source, const std::string &target) {
+    FCITX_D();
+    if (source.empty() || source == target) return;
+    if (source != d->activeScope_ && !d->inactive_.contains(source)) return;
+    const auto &from = d->scope(source);
+    auto &to = d->scope(target);
+    // Merge oldest pool to hottest pool and cascade evictions downward so
+    // hot sentences in target pool[0] are preserved in pool[1] rather than dropped.
+    for (size_t i = from.size(); i-- > 0;) {
+        auto evicted = to[i].appendFrom(from[i]);
+        if (!evicted.empty() && i + 1 < to.size()) {
+            d->populateSentenceIn(to, i + 1, std::move(evicted));
+        }
+    }
+    clearScope(source);
+}
 
 void HistoryBigram::setUnknownPenalty(float unknown) {
     FCITX_D();
@@ -671,12 +875,29 @@ float HistoryBigram::scoreWithCode(WordWithCodeView prev,
     const float unigramWeight = 1.0F - bigramWeight;
     const float poolWeightHalf = d->poolWeight_[0] / 2.0F;
 
-    // add 0.5 to avoid div 0
-    float pr = unigramWeight * d->unigramFreq(cur) /
-               (d->unigramSize() + poolWeightHalf);
+    // Normalize unigrams by actual weighted token mass (at least nominal
+    // unigramSize) so multi-word sentences don't over-inflate probabilities.
+    const float unigramDenom =
+        std::max(d->unigramSize(), d->unigramMass()) + poolWeightHalf;
+    float pr = unigramWeight * d->unigramFreq(cur) / unigramDenom;
     if (!d->useOnlyUnigram_) {
-        pr += bigramWeight * d->bigramFreq(prev, cur) /
-              (d->unigramFreq(prev) + poolWeightHalf);
+        float biWeighted = 0.0F;
+        int32_t rawBi = 0;
+        for (size_t i = 0; i < d->pools_.size(); ++i) {
+            const int32_t c = d->pools_[i].bigramFreq(prev, cur);
+            if (c > 0) {
+                rawBi += c;
+                biWeighted += static_cast<float>(c) * d->poolWeight_[i];
+            }
+        }
+        if (biWeighted > 0.0F) {
+            // Attenuate 1-hit accidental Pool-0 bigrams while preserving full
+            // probability mass for repeated (confirmed) user bigrams.
+            const float biConf =
+                (rawBi <= 1) ? 0.25F : (rawBi == 2 ? 0.72F : 1.0F);
+            pr += bigramWeight * biConf * biWeighted /
+                  (d->unigramFreq(prev) + poolWeightHalf);
+        }
     }
 
     pr = std::min<float>(pr, 1.0F);
@@ -696,7 +917,24 @@ void HistoryBigram::load(std::istream &in) {
         throw std::invalid_argument("Invalid history magic.");
     }
     throw_if_io_fail(unmarshall(in, version));
+    const auto previous = d->activeScope_;
+    clear();
+    d->activeScope_.clear();
     switch (version) {
+    case scopedHistoryVersion:
+        readZSTDCompressed(in, [d](std::istream &stream) {
+            uint32_t count = 0;
+            throw_if_io_fail(unmarshall(stream, count));
+            if (count > 256) {
+                throw std::invalid_argument("Too many history scopes.");
+            }
+            while (count--) {
+                std::string id;
+                throw_if_io_fail(unmarshallString(stream, id));
+                for (auto &pool : d->scope(id)) pool.load(stream);
+            }
+        });
+        break;
     case 1:
         std::ranges::for_each(d->pools_ | std::views::take(2),
                               [&in](auto &pool) { pool.load(in); });
@@ -718,6 +956,7 @@ void HistoryBigram::load(std::istream &in) {
     default:
         throw std::invalid_argument("Invalid history version.");
     }
+    setScope(previous);
 }
 
 void HistoryBigram::loadText(std::istream &in) {
@@ -728,11 +967,54 @@ void HistoryBigram::loadText(std::istream &in) {
 void HistoryBigram::save(std::ostream &out) {
     FCITX_D();
     throw_if_io_fail(marshall(out, historyBinaryFormatMagic));
+    if (!d->inactive_.empty() || !d->activeScope_.empty()) {
+        throw_if_io_fail(marshall(out, scopedHistoryVersion));
+        writeZSTDCompressed(out, [d](std::ostream &stream) {
+            const uint32_t count = d->inactive_.size() + 1;
+            throw_if_io_fail(marshall(stream, count));
+            auto saveScope = [&](const std::string &id, auto &pools) {
+                throw_if_io_fail(marshallString(stream, id));
+                for (auto &pool : pools) pool.save(stream);
+            };
+            saveScope(d->activeScope_, d->pools_);
+            for (auto &[id, pools] : d->inactive_) saveScope(id, pools);
+        });
+        return;
+    }
     throw_if_io_fail(marshall(out, historyBinaryFormatVersion));
 
     writeZSTDCompressed(out, [d](std::ostream &compressOut) {
         std::ranges::for_each(
             d->pools_, [&compressOut](auto &pool) { pool.save(compressOut); });
+    });
+}
+
+void HistoryBigram::saveLegacyV4(std::ostream &out) {
+    FCITX_D();
+    throw_if_io_fail(marshall(out, historyBinaryFormatMagic));
+    throw_if_io_fail(marshall(out, historyBinaryFormatVersion));
+
+    writeZSTDCompressed(out, [d](std::ostream &compressOut) {
+        if (d->activeScope_.empty()) {
+            std::ranges::for_each(d->pools_, [&compressOut](auto &pool) {
+                pool.save(compressOut);
+            });
+            return;
+        }
+        if (auto it = d->inactive_.find(""); it != d->inactive_.end()) {
+            std::ranges::for_each(it->second, [&compressOut](auto &pool) {
+                pool.save(compressOut);
+            });
+            return;
+        }
+        std::vector<HistoryBigramPool> emptyPools;
+        emptyPools.reserve(d->pools_.size());
+        for (const auto &p : d->pools_) {
+            emptyPools.emplace_back(p.maxSize());
+        }
+        std::ranges::for_each(emptyPools, [&compressOut](auto &pool) {
+            pool.save(compressOut);
+        });
     });
 }
 
@@ -744,6 +1026,7 @@ void HistoryBigram::dump(std::ostream &out) {
 
 void HistoryBigram::clear() {
     FCITX_D();
+    d->inactive_.clear();
     std::ranges::for_each(d->pools_, std::mem_fn(&HistoryBigramPool::clear));
 }
 
@@ -751,6 +1034,9 @@ void HistoryBigram::forget(std::string_view word) { forget(word, ""); }
 
 void HistoryBigram::forget(std::string_view word, std::string_view code) {
     FCITX_D();
+    for (auto &[_, pools] : d->inactive_) {
+        for (auto &pool : pools) pool.forget(word, code);
+    }
     std::ranges::for_each(
         d->pools_, [word, code](auto &pool) { pool.forget(word, code); });
 }
@@ -769,10 +1055,56 @@ void HistoryBigram::fillPredict(std::unordered_set<std::string> &words,
         lookup = "<s>";
     }
     lookup += bigramSeparator;
-    std::ranges::for_each(
-        d->pools_, [&words, &lookup, maxSize](const HistoryBigramPool &pool) {
-            pool.fillPredict(words, lookup, maxSize);
-        });
+    if (maxSize == 0) {
+        std::ranges::for_each(
+            d->pools_, [&words, &lookup](const HistoryBigramPool &pool) {
+                pool.fillPredict(words, lookup, 0);
+            });
+        return;
+    }
+    // Aggregate recency-weighted frequencies and raw counts across all pools
+    // before selecting top-K so UTF-8 lexicographic trie order cannot starve
+    // high-frequency words and 1-hit Pool-0 noise cannot starve confirmed
+    // Pool-1/2 bigrams before Prediction filters rawBi < 2.
+    const size_t scanLimit = std::max<size_t>(maxSize * 48, 2048);
+    std::unordered_map<std::string, WeightedTrie::PredictAgg> scored;
+    scored.reserve(std::min<size_t>(scanLimit, 512));
+    for (size_t i = 0; i < d->pools_.size(); ++i) {
+        d->pools_[i].fillPredictWeighted(scored, lookup, d->poolWeight_[i],
+                                         scanLimit);
+    }
+    struct RankedItem {
+        bool confirmed = false;
+        float weighted = 0.0F;
+        int32_t raw = 0;
+        std::string word;
+    };
+    std::vector<RankedItem> ranked;
+    ranked.reserve(scored.size());
+    for (auto &[w, agg] : scored) {
+        if (!words.contains(w)) {
+            ranked.push_back(
+                {agg.raw >= 2, agg.weighted, agg.raw, std::move(w)});
+        }
+    }
+    const size_t remain = maxSize - words.size();
+    if (ranked.size() > remain) {
+        std::nth_element(
+            ranked.begin(), ranked.begin() + remain, ranked.end(),
+            [](const RankedItem &lhs, const RankedItem &rhs) {
+                if (lhs.confirmed != rhs.confirmed) {
+                    return lhs.confirmed > rhs.confirmed;
+                }
+                if (lhs.weighted != rhs.weighted) {
+                    return lhs.weighted > rhs.weighted;
+                }
+                return lhs.raw > rhs.raw;
+            });
+        ranked.resize(remain);
+    }
+    for (auto &item : ranked) {
+        words.emplace(std::move(item.word));
+    }
 }
 
 bool HistoryBigram::containsBigram(std::string_view prev,
@@ -833,6 +1165,11 @@ void HistoryBigram::addWithContext(const std::vector<WordWithCode> &context,
         !d->pools_[0].maybeAppendToLatestSentence(context, newSentence)) {
         addWithCode(newSentence);
     }
+}
+
+bool HistoryBigram::undoLatest(const std::vector<WordWithCode> &sentence) {
+    FCITX_D();
+    return d->pools_[0].undoLatest(sentence);
 }
 
 } // namespace libime

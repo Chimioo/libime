@@ -1,0 +1,3381 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+#include "pinyinliving.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <numeric>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
+namespace libime {
+namespace {
+
+constexpr int32_t kModelMagic = 0x4D494F32; // "MIO2"
+constexpr uint32_t kUserMagic = 0x4D4C5632; // "MLV2"
+constexpr uint32_t kUserVersionV1 = 1;
+constexpr uint32_t kUserVersion = 2;
+constexpr int kMaxSeqLen = 48;
+constexpr int kShortlistSize = 4096;
+constexpr int kRank = 16;
+constexpr int kL2Cap = 2048;
+constexpr size_t kMaxScopes = 16;
+constexpr uint64_t kSequenceTimeoutSec = 45;
+constexpr size_t kMaxL1Contexts = 4096;
+constexpr size_t kMaxL1Followers = 16;
+constexpr size_t kMaxL1WordClauses = 16384;
+constexpr size_t kMaxL1PhrasePinyin = 4096;
+constexpr size_t kMaxL3aBUser = 4096;
+
+// v2 dev-calibrated parameters (verified on held-out test & cold-start curve)
+constexpr float kWarmupTokens = 2000.0F;
+constexpr float kMaxDeltaRatio = 0.65F;
+constexpr float kL3Lr = 0.004F;
+constexpr float kL3Decay = 0.9990F;
+constexpr float kL2SurpriseThresh = 0.35F;
+constexpr float kL2SimFloorZero = 0.56F;
+constexpr float kL2SimMidZero = 0.72F;
+constexpr float kL2MaxLamZero = 0.12F;
+constexpr float kL2SimFloorPy = 0.42F;
+constexpr float kL2SimMidPy = 0.58F;
+constexpr float kL2MaxLamPy = 0.35F;
+constexpr float kRepeatFloorSingle = 0.22F;
+constexpr float kRepeatFloorMulti = 0.28F;
+constexpr std::array<float, 3> kL1Alphas = {18.0F, 8.1F, 4.5F};
+constexpr std::array<float, 3> kL1Betas = {2.5F, 1.8F, 1.2F};
+constexpr std::array<int, 3> kL1MinHits = {2, 2, 1};
+
+struct TransparentStrHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string &s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
+struct TransparentStrEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+        return a == b;
+    }
+};
+
+inline int32_t dotI8(const int8_t *a, const int8_t *b, int n) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    int i = 0;
+#if defined(__ARM_FEATURE_DOTPROD)
+    int32x4_t acc = vdupq_n_s32(0);
+    for (; i + 16 <= n; i += 16) {
+        acc = vdotq_s32(acc, vld1q_s8(a + i), vld1q_s8(b + i));
+    }
+    int32_t sum = vaddvq_s32(acc);
+#else
+    int32x4_t acc = vdupq_n_s32(0);
+    for (; i + 16 <= n; i += 16) {
+        const int8x16_t va = vld1q_s8(a + i);
+        const int8x16_t vb = vld1q_s8(b + i);
+        const int16x8_t lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+        const int16x8_t hi = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
+        acc = vpadalq_s16(acc, lo);
+        acc = vpadalq_s16(acc, hi);
+    }
+    int32_t sum = vgetq_lane_s32(acc, 0) + vgetq_lane_s32(acc, 1) +
+                  vgetq_lane_s32(acc, 2) + vgetq_lane_s32(acc, 3);
+#endif
+    for (; i < n; ++i) {
+        sum += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
+    }
+    return sum;
+#else
+    int32_t sum = 0;
+    for (int i = 0; i < n; ++i) {
+        sum += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
+    }
+    return sum;
+#endif
+}
+
+struct QMat {
+    int rows = 0;
+    int cols = 0;
+    std::vector<int8_t> q;
+    std::vector<float> s;
+
+    bool read(std::istream &in, int r, int c) {
+        if (r <= 0 || c <= 0 || r > 65536 || c > 4096) {
+            return false;
+        }
+        rows = r;
+        cols = c;
+        q.resize(static_cast<size_t>(r) * c);
+        s.resize(static_cast<size_t>(r));
+        if (!in.read(reinterpret_cast<char *>(q.data()),
+                     static_cast<std::streamsize>(q.size()))) {
+            return false;
+        }
+        if (!in.read(reinterpret_cast<char *>(s.data()),
+                     static_cast<std::streamsize>(s.size() * sizeof(float)))) {
+            return false;
+        }
+        return true;
+    }
+
+    inline float dotRowI8(int rowIdx, const int8_t *xq, float xScale) const {
+        const int8_t *row = q.data() + static_cast<size_t>(rowIdx) * cols;
+        return static_cast<float>(dotI8(row, xq, cols)) * (s[rowIdx] * xScale);
+    }
+
+    inline void matvecI8(const int8_t *xq, float xScale, float *y) const {
+        for (int i = 0; i < rows; ++i) {
+            y[i] = dotRowI8(i, xq, xScale);
+        }
+    }
+
+    inline void rowDequant(int rowIdx, float *out) const {
+        const int8_t *row = q.data() + static_cast<size_t>(rowIdx) * cols;
+        const float sc = s[rowIdx];
+        for (int j = 0; j < cols; ++j) {
+            out[j] = static_cast<float>(row[j]) * sc;
+        }
+    }
+};
+
+inline float quantizeVec(const float *x, int n, int8_t *xq) {
+    float maxAbs = 1e-8F;
+    for (int i = 0; i < n; ++i) {
+        const float a = std::fabs(x[i]);
+        if (a > maxAbs) {
+            maxAbs = a;
+        }
+    }
+    const float sc = maxAbs / 127.0F;
+    const float inv = 127.0F / maxAbs;
+    for (int i = 0; i < n; ++i) {
+        const int v = static_cast<int>(std::lrintf(x[i] * inv));
+        xq[i] = static_cast<int8_t>(std::clamp(v, -127, 127));
+    }
+    return sc;
+}
+
+inline void rmsnorm(const float *x, const float *w, int n, float *y) {
+    float ss = 0.0F;
+    for (int i = 0; i < n; ++i) {
+        ss += x[i] * x[i];
+    }
+    const float inv = 1.0F / std::sqrt(ss / static_cast<float>(n) + 1e-6F);
+    for (int i = 0; i < n; ++i) {
+        y[i] = x[i] * inv * w[i];
+    }
+}
+
+inline void applyRopeOne(float *v, const float *c, const float *s,
+                         int headDim) {
+    const int half = headDim / 2;
+    for (int i = 0; i < half; ++i) {
+        const float x1 = v[2 * i];
+        const float x2 = v[2 * i + 1];
+        v[2 * i] = x1 * c[i] - x2 * s[i];
+        v[2 * i + 1] = x1 * s[i] + x2 * c[i];
+    }
+}
+
+size_t utf8CharCount(std::string_view s) {
+    size_t n = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0U) != 0x80U) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+std::string stripPinyin(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (char c : raw) {
+        if (c >= 'a' && c <= 'z') {
+            out.push_back(c);
+        } else if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        }
+    }
+    return out;
+}
+
+std::string extractPinyinInitials(std::string_view formattedPy) {
+    std::string out;
+    bool atStart = true;
+    for (char c : formattedPy) {
+        if (c == '\'' || c == ' ' || c == '\t') {
+            atStart = true;
+            continue;
+        }
+        char lc = '\0';
+        if (c >= 'a' && c <= 'z') {
+            lc = c;
+        } else if (c >= 'A' && c <= 'Z') {
+            lc = static_cast<char>(c - 'A' + 'a');
+        }
+        if (lc != '\0') {
+            if (atStart) {
+                out.push_back(lc);
+                atStart = false;
+            }
+        } else {
+            atStart = true;
+        }
+    }
+    return out;
+}
+
+bool isLowerAsciiLetters(std::string_view s) {
+    if (s.empty()) {
+        return false;
+    }
+    for (char c : s) {
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t utf8CharStep(const char *p, size_t rem) {
+    if (rem == 0) {
+        return 0;
+    }
+    const auto b0 = static_cast<unsigned char>(p[0]);
+    if ((b0 & 0x80U) == 0) {
+        return 1;
+    }
+    if ((b0 & 0xE0U) == 0xC0U && rem >= 2) {
+        return 2;
+    }
+    if ((b0 & 0xF0U) == 0xE0U && rem >= 3) {
+        return 3;
+    }
+    if ((b0 & 0xF8U) == 0xF0U && rem >= 4) {
+        return 4;
+    }
+    return 1;
+}
+
+// Recognize full CJK Unified Ideographs (Ext-A, Main + Unicode updates,
+// Compatibility Ideographs, and 4-byte Ext-B..F).
+bool isHanAt(const char *p, size_t rem, size_t &stepOut) {
+    stepOut = utf8CharStep(p, rem);
+    if (stepOut == 3) {
+        const auto b0 = static_cast<unsigned char>(p[0]);
+        const auto b1 = static_cast<unsigned char>(p[1]);
+        const auto b2 = static_cast<unsigned char>(p[2]);
+        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) {
+            return false;
+        }
+        const int cp =
+            ((b0 & 0x0FU) << 12) | ((b1 & 0x3FU) << 6) | (b2 & 0x3FU);
+        return (cp >= 0x3400 && cp <= 0x4DBF) ||
+               (cp >= 0x4E00 && cp <= 0x9FFF) ||
+               (cp >= 0xF900 && cp <= 0xFAFF);
+    }
+    if (stepOut == 4) {
+        const auto b0 = static_cast<unsigned char>(p[0]);
+        const auto b1 = static_cast<unsigned char>(p[1]);
+        const auto b2 = static_cast<unsigned char>(p[2]);
+        const auto b3 = static_cast<unsigned char>(p[3]);
+        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U ||
+            (b3 & 0xC0U) != 0x80U) {
+            return false;
+        }
+        const int cp = ((b0 & 0x07U) << 18) | ((b1 & 0x3FU) << 12) |
+                       ((b2 & 0x3FU) << 6) | (b3 & 0x3FU);
+        return (cp >= 0x20000 && cp <= 0x2EE5F);
+    }
+    return false;
+}
+
+bool isAllHan(std::string_view s) {
+    if (s.empty()) {
+        return false;
+    }
+    for (size_t i = 0; i < s.size();) {
+        size_t step = 0;
+        if (!isHanAt(s.data() + i, s.size() - i, step) || step == 0) {
+            return false;
+        }
+        i += step;
+    }
+    return true;
+}
+
+bool isAsciiWordChar(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '+' ||
+           c == '#' || c == '.';
+}
+
+struct ModelFingerprint {
+    int32_t V = 0;
+    int32_t C = 0;
+    int32_t dEmb = 0;
+    int32_t dModel = 0;
+    uint64_t vocabHash = 0;
+
+    bool valid() const { return V > 0 && dEmb > 0 && dModel > 0; }
+    bool operator==(const ModelFingerprint &o) const {
+        return V == o.V && C == o.C && dEmb == o.dEmb && dModel == o.dModel &&
+               vocabHash == o.vocabHash;
+    }
+    bool operator!=(const ModelFingerprint &o) const { return !(*this == o); }
+};
+
+inline void fnvMixByte(uint64_t &h, uint8_t b) {
+    h ^= static_cast<uint64_t>(b);
+    h *= 1099511628211ULL;
+}
+
+inline void fnvMixStr(uint64_t &h, std::string_view sv) {
+    for (unsigned char c : sv) {
+        fnvMixByte(h, c);
+    }
+    fnvMixByte(h, 0xFFU);
+}
+
+struct Block {
+    std::vector<float> norm1;
+    std::vector<float> norm2;
+    QMat wqkv;
+    QMat wo;
+    QMat wgate;
+    QMat wup;
+    QMat wdown;
+};
+
+struct ModelData {
+    int V = 0;
+    int C = 0;
+    int dEmb = 0;
+    int dModel = 0;
+    int nLayers = 0;
+    int nHeads = 0;
+    int ffn = 0;
+    int headDim = 0;
+    int unkId = 0;
+    ModelFingerprint fp;
+
+    std::unordered_map<std::string, uint16_t, TransparentStrHash,
+                       TransparentStrEq>
+        charToId;
+    std::vector<std::string> words;
+    std::vector<std::string> pinyins;
+    std::vector<uint8_t> wordCharLens;
+    std::vector<uint8_t> strippedPyLens;
+    std::vector<std::string> wordInitials;
+    std::unordered_map<std::string, int, TransparentStrHash, TransparentStrEq>
+        wordToId;
+    std::unordered_map<std::string, std::vector<int>, TransparentStrHash,
+                       TransparentStrEq>
+        prefixIndex;
+    std::unordered_map<std::string, std::vector<int>, TransparentStrHash,
+                       TransparentStrEq>
+        jianpinIndex;
+
+    QMat effEmb;
+    QMat charEmb;
+    QMat projIn;
+    QMat projOut;
+    std::vector<Block> blocks;
+    std::vector<float> normF;
+    std::vector<float> outBias;
+    std::vector<float> ropeCos;
+    std::vector<float> ropeSin;
+
+    bool loadFromFile(const std::string &path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            return false;
+        }
+        int32_t hdr[9]{};
+        if (!f.read(reinterpret_cast<char *>(hdr), sizeof(hdr)) ||
+            hdr[0] != kModelMagic) {
+            return false;
+        }
+        V = hdr[1];
+        C = hdr[2];
+        dEmb = hdr[3];
+        dModel = hdr[4];
+        nLayers = hdr[5];
+        nHeads = hdr[6];
+        ffn = hdr[7];
+        const int nCharEntries = hdr[8];
+        if (V < 4 || V > 65535 || C < 4 || C > 16384 || dEmb <= 0 ||
+            dEmb > 512 || dModel <= 0 || dModel > 1024 || nLayers <= 0 ||
+            nLayers > 12 || nHeads <= 0 || (dModel % nHeads) != 0 ||
+            ffn <= 0 || nCharEntries < 0 || nCharEntries > C) {
+            return false;
+        }
+        headDim = dModel / nHeads;
+        unkId = V - 1;
+
+        charToId.reserve(static_cast<size_t>(nCharEntries) * 2);
+        for (int i = 0; i < nCharEntries; ++i) {
+            uint8_t len = 0;
+            uint16_t cid = 0;
+            if (!f.read(reinterpret_cast<char *>(&len), 1)) {
+                return false;
+            }
+            std::string ch(len, '\0');
+            if (len > 0 && !f.read(ch.data(), len)) {
+                return false;
+            }
+            if (!f.read(reinterpret_cast<char *>(&cid), 2)) {
+                return false;
+            }
+            charToId.emplace(std::move(ch), cid);
+        }
+
+        words.resize(static_cast<size_t>(V));
+        pinyins.resize(static_cast<size_t>(V));
+        wordCharLens.resize(static_cast<size_t>(V), 0);
+        strippedPyLens.resize(static_cast<size_t>(V), 0);
+        wordInitials.resize(static_cast<size_t>(V));
+        wordToId.reserve(static_cast<size_t>(V) * 2);
+        uint64_t vh = 14695981039346656037ULL;
+        for (int i = 0; i < V; ++i) {
+            uint8_t wlen = 0;
+            uint8_t plen = 0;
+            if (!f.read(reinterpret_cast<char *>(&wlen), 1)) {
+                return false;
+            }
+            words[i].resize(wlen);
+            if (wlen > 0 && !f.read(words[i].data(), wlen)) {
+                return false;
+            }
+            if (!f.read(reinterpret_cast<char *>(&plen), 1)) {
+                return false;
+            }
+            pinyins[i].resize(plen);
+            if (plen > 0 && !f.read(pinyins[i].data(), plen)) {
+                return false;
+            }
+            if (i < 32 || i + 32 >= V || (i & 15) == 0) {
+                fnvMixStr(vh, words[i]);
+            }
+            wordCharLens[i] = static_cast<uint8_t>(
+                std::min<size_t>(255, utf8CharCount(words[i])));
+            if (i > 0 && i < unkId && !words[i].empty()) {
+                wordToId.emplace(words[i], i);
+                const std::string stripped = stripPinyin(pinyins[i]);
+                strippedPyLens[i] =
+                    static_cast<uint8_t>(std::min<size_t>(255, stripped.size()));
+                const size_t maxK = std::min<size_t>(3, stripped.size());
+                for (size_t k = 1; k <= maxK; ++k) {
+                    prefixIndex[stripped.substr(0, k)].push_back(i);
+                }
+                std::string inits = extractPinyinInitials(pinyins[i]);
+                if (inits.size() >= 2) {
+                    const size_t maxJ = std::min<size_t>(3, inits.size());
+                    for (size_t k = 2; k <= maxJ; ++k) {
+                        const std::string jp = inits.substr(0, k);
+                        if (!stripped.starts_with(jp)) {
+                            jianpinIndex[jp].push_back(i);
+                        }
+                    }
+                }
+                wordInitials[i] = std::move(inits);
+            }
+        }
+        fp = ModelFingerprint{V, C, dEmb, dModel, vh};
+
+        auto readVec = [&](std::vector<float> &v, int n) -> bool {
+            v.resize(static_cast<size_t>(n));
+            return static_cast<bool>(f.read(
+                reinterpret_cast<char *>(v.data()),
+                static_cast<std::streamsize>(static_cast<size_t>(n) *
+                                             sizeof(float))));
+        };
+
+        if (!effEmb.read(f, V, dEmb) || !charEmb.read(f, C, dEmb) ||
+            !projIn.read(f, dModel, dEmb)) {
+            return false;
+        }
+        blocks.resize(static_cast<size_t>(nLayers));
+        for (int i = 0; i < nLayers; ++i) {
+            auto &b = blocks[i];
+            if (!readVec(b.norm1, dModel) || !b.wqkv.read(f, 3 * dModel, dModel) ||
+                !b.wo.read(f, dModel, dModel) || !readVec(b.norm2, dModel) ||
+                !b.wgate.read(f, ffn, dModel) || !b.wup.read(f, ffn, dModel) ||
+                !b.wdown.read(f, dModel, ffn)) {
+                return false;
+            }
+        }
+        if (!readVec(normF, dModel) || !projOut.read(f, dEmb, dModel) ||
+            !readVec(outBias, V)) {
+            return false;
+        }
+
+        const int half = headDim / 2;
+        ropeCos.resize(static_cast<size_t>(kMaxSeqLen) * half);
+        ropeSin.resize(static_cast<size_t>(kMaxSeqLen) * half);
+        for (int pos = 0; pos < kMaxSeqLen; ++pos) {
+            for (int i = 0; i < half; ++i) {
+                const float freq =
+                    1.0F / std::pow(1000.0F, static_cast<float>(2 * i) /
+                                                 static_cast<float>(headDim));
+                const float ang = static_cast<float>(pos) * freq;
+                ropeCos[static_cast<size_t>(pos) * half + i] = std::cos(ang);
+                ropeSin[static_cast<size_t>(pos) * half + i] = std::sin(ang);
+            }
+        }
+        return true;
+    }
+
+    int lookupWord(std::string_view w) const {
+        auto it = wordToId.find(w);
+        return it == wordToId.end() ? unkId : it->second;
+    }
+
+    void encodeWordEmbedding(std::string_view word, int wid, float *out,
+                             float *tmpBuf) const {
+        if (wid > 0 && wid < unkId) {
+            effEmb.rowDequant(wid, out);
+            return;
+        }
+        // Compositional character embedding fallback for OOV words!
+        std::fill(out, out + dEmb, 0.0F);
+        int countChars = 0;
+        for (size_t i = 0; i < word.size();) {
+            const size_t step = utf8CharStep(word.data() + i, word.size() - i);
+            if (step == 0 || i + step > word.size()) {
+                break;
+            }
+            auto it = charToId.find(word.substr(i, step));
+            const int cid = (it == charToId.end())
+                                ? (C - 1)
+                                : static_cast<int>(it->second);
+            charEmb.rowDequant(cid, tmpBuf);
+            for (int j = 0; j < dEmb; ++j) {
+                out[j] += tmpBuf[j];
+            }
+            ++countChars;
+            i += step;
+        }
+        if (countChars > 0) {
+            const float inv = 1.0F / std::sqrt(static_cast<float>(countChars));
+            for (int j = 0; j < dEmb; ++j) {
+                out[j] *= inv;
+            }
+        } else {
+            effEmb.rowDequant(unkId, out);
+        }
+    }
+
+    void segmentHanRun(std::string_view run,
+                       std::vector<std::string> &out) const {
+        if (run.empty()) {
+            return;
+        }
+        if (lookupWord(run) != unkId || utf8CharCount(run) <= 4) {
+            out.emplace_back(run);
+            return;
+        }
+        // Collect exact UTF-8 char byte boundaries so 3-byte AND 4-byte CJK
+        // chars are both sliced cleanly without misalignment.
+        std::vector<size_t> offsets;
+        offsets.reserve(run.size() / 3 + 2);
+        for (size_t i = 0; i < run.size();) {
+            offsets.push_back(i);
+            const size_t step = utf8CharStep(run.data() + i, run.size() - i);
+            i += std::max<size_t>(1, step);
+        }
+        offsets.push_back(run.size());
+        const size_t nChars = offsets.size() - 1;
+        size_t ci = 0;
+        std::string pendingOov;
+        while (ci < nChars) {
+            size_t bestChars = 0;
+            const size_t maxC = std::min<size_t>(6, nChars - ci);
+            for (size_t lenC = maxC; lenC >= 1; --lenC) {
+                if (lenC == 1 && !pendingOov.empty()) {
+                    continue;
+                }
+                const std::string_view sub =
+                    run.substr(offsets[ci], offsets[ci + lenC] - offsets[ci]);
+                if (lookupWord(sub) != unkId) {
+                    bestChars = lenC;
+                    break;
+                }
+            }
+            if (bestChars > 0) {
+                if (!pendingOov.empty()) {
+                    out.push_back(std::move(pendingOov));
+                    pendingOov.clear();
+                }
+                out.emplace_back(run.substr(
+                    offsets[ci], offsets[ci + bestChars] - offsets[ci]));
+                ci += bestChars;
+            } else {
+                pendingOov.append(run.data() + offsets[ci],
+                                  offsets[ci + 1] - offsets[ci]);
+                ++ci;
+            }
+        }
+        if (!pendingOov.empty()) {
+            out.push_back(std::move(pendingOov));
+        }
+    }
+
+    // Segment a committed string into vocab words while preserving short OOV
+    // slang/names (<= 4 Han chars) and splitting mixed Han+ASCII runs cleanly
+    // (e.g. "用Python写脚本" -> ["用", "Python", "写", "脚本"]).
+    std::vector<std::string> segmentForLiving(std::string_view text) const {
+        std::vector<std::string> out;
+        if (text.empty()) {
+            return out;
+        }
+        if (lookupWord(text) != unkId) {
+            out.emplace_back(text);
+            return out;
+        }
+        if (isAllHan(text)) {
+            segmentHanRun(text, out);
+            return out;
+        }
+        // Check if text mixes Han and non-Han runs (e.g. "用Python写脚本")
+        bool hasHan = false;
+        bool hasNonHan = false;
+        for (size_t i = 0; i < text.size();) {
+            size_t step = 0;
+            if (isHanAt(text.data() + i, text.size() - i, step)) {
+                hasHan = true;
+            } else {
+                hasNonHan = true;
+            }
+            i += std::max<size_t>(1, step);
+        }
+        if (!hasHan || !hasNonHan) {
+            out.emplace_back(text);
+            return out;
+        }
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t step = 0;
+            if (isHanAt(text.data() + pos, text.size() - pos, step)) {
+                const size_t start = pos;
+                while (pos < text.size()) {
+                    size_t st = 0;
+                    if (!isHanAt(text.data() + pos, text.size() - pos, st)) {
+                        break;
+                    }
+                    pos += std::max<size_t>(1, st);
+                }
+                segmentHanRun(text.substr(start, pos - start), out);
+            } else if (isAsciiWordChar(text[pos])) {
+                const size_t start = pos;
+                while (pos < text.size() && isAsciiWordChar(text[pos])) {
+                    ++pos;
+                }
+                out.emplace_back(text.substr(start, pos - start));
+            } else {
+                pos += std::max<size_t>(1, step);
+            }
+        }
+        if (out.empty()) {
+            out.emplace_back(text);
+        }
+        return out;
+    }
+};
+
+struct StepScratch {
+    std::vector<float> emb;
+    std::vector<float> charTmp;
+    std::vector<float> x;
+    std::vector<float> tmp;
+    std::vector<float> qkv;
+    std::vector<float> att;
+    std::vector<float> gate;
+    std::vector<float> up;
+    std::vector<int8_t> xq;
+    std::vector<float> qAdapt;
+    std::vector<int8_t> qq;
+    std::vector<float> flatProbs;
+    std::vector<uint8_t> seen;
+    std::vector<int> pool;
+    std::vector<float> logits;
+
+    void ensure(const ModelData &m) {
+        if (static_cast<int>(emb.size()) != m.dEmb) {
+            emb.resize(static_cast<size_t>(m.dEmb));
+            charTmp.resize(static_cast<size_t>(m.dEmb));
+            qAdapt.resize(static_cast<size_t>(m.dEmb));
+            qq.resize(static_cast<size_t>(m.dEmb));
+        }
+        if (static_cast<int>(x.size()) != m.dModel) {
+            x.resize(static_cast<size_t>(m.dModel));
+            tmp.resize(static_cast<size_t>(m.dModel));
+            qkv.resize(static_cast<size_t>(3 * m.dModel));
+            att.resize(static_cast<size_t>(m.dModel));
+        }
+        if (static_cast<int>(gate.size()) != m.ffn) {
+            gate.resize(static_cast<size_t>(m.ffn));
+            up.resize(static_cast<size_t>(m.ffn));
+        }
+        const size_t maxDim =
+            static_cast<size_t>(std::max({m.dEmb, m.dModel, m.ffn}));
+        if (xq.size() < maxDim) {
+            xq.resize(maxDim);
+        }
+        if (static_cast<int>(flatProbs.size()) != m.V) {
+            flatProbs.assign(static_cast<size_t>(m.V), 0.0F);
+            seen.assign(static_cast<size_t>(m.V), 0);
+        }
+    }
+};
+
+struct KVCache {
+    int len = 0;
+    std::vector<std::string> words;
+    std::vector<float> kBuf;
+    std::vector<float> vBuf;
+    std::vector<float> lastH;
+    std::vector<float> lastQ;
+
+    void init(const ModelData &m) {
+        kBuf.assign(static_cast<size_t>(m.nLayers) * kMaxSeqLen * m.dModel, 0.0F);
+        vBuf.assign(static_cast<size_t>(m.nLayers) * kMaxSeqLen * m.dModel, 0.0F);
+        lastH.assign(static_cast<size_t>(m.dModel), 0.0F);
+        lastQ.assign(static_cast<size_t>(m.dEmb), 0.0F);
+        words.clear();
+        len = 0;
+    }
+
+    void reset() {
+        words.clear();
+        len = 0;
+    }
+};
+
+void runStep(const ModelData &m, KVCache &kv, StepScratch &scBuf,
+             std::string_view word) {
+    if (kv.len >= kMaxSeqLen) {
+        // Keep the latest half of context when clause exceeds 48 tokens
+        std::vector<std::string> tail(kv.words.begin() + kMaxSeqLen / 2,
+                                      kv.words.end());
+        kv.reset();
+        for (const auto &w : tail) {
+            runStep(m, kv, scBuf, w);
+        }
+    }
+    scBuf.ensure(m);
+    const int pos = kv.len;
+    const int wid = m.lookupWord(word);
+
+    auto &emb = scBuf.emb;
+    auto &x = scBuf.x;
+    auto &tmp = scBuf.tmp;
+    auto &qkv = scBuf.qkv;
+    auto &att = scBuf.att;
+    auto &gate = scBuf.gate;
+    auto &up = scBuf.up;
+    auto &xq = scBuf.xq;
+    std::array<float, kMaxSeqLen> scores{};
+
+    m.encodeWordEmbedding(word, wid, emb.data(), scBuf.charTmp.data());
+    float sc = quantizeVec(emb.data(), m.dEmb, xq.data());
+    m.projIn.matvecI8(xq.data(), sc, x.data());
+
+    const int half = m.headDim / 2;
+    const float *rc = m.ropeCos.data() + static_cast<size_t>(pos) * half;
+    const float *rs = m.ropeSin.data() + static_cast<size_t>(pos) * half;
+    const float invSqrtD = 1.0F / std::sqrt(static_cast<float>(m.headDim));
+
+    for (int li = 0; li < m.nLayers; ++li) {
+        const auto &b = m.blocks[li];
+        rmsnorm(x.data(), b.norm1.data(), m.dModel, tmp.data());
+        sc = quantizeVec(tmp.data(), m.dModel, xq.data());
+        b.wqkv.matvecI8(xq.data(), sc, qkv.data());
+
+        float *q = qkv.data();
+        float *k = qkv.data() + m.dModel;
+        float *v = qkv.data() + 2 * m.dModel;
+        for (int h = 0; h < m.nHeads; ++h) {
+            applyRopeOne(q + h * m.headDim, rc, rs, m.headDim);
+            applyRopeOne(k + h * m.headDim, rc, rs, m.headDim);
+        }
+
+        const size_t layerOff =
+            static_cast<size_t>(li) * kMaxSeqLen * m.dModel;
+        float *kDst = kv.kBuf.data() + layerOff + static_cast<size_t>(pos) * m.dModel;
+        float *vDst = kv.vBuf.data() + layerOff + static_cast<size_t>(pos) * m.dModel;
+        std::copy(k, k + m.dModel, kDst);
+        std::copy(v, v + m.dModel, vDst);
+
+        const int T = pos + 1;
+        std::fill(att.begin(), att.end(), 0.0F);
+        for (int h = 0; h < m.nHeads; ++h) {
+            const float *qh = q + h * m.headDim;
+            float peak = -1e30F;
+            for (int t = 0; t < T; ++t) {
+                const float *kh = kv.kBuf.data() + layerOff +
+                                  static_cast<size_t>(t) * m.dModel +
+                                  h * m.headDim;
+                float dot = 0.0F;
+                for (int j = 0; j < m.headDim; ++j) {
+                    dot += qh[j] * kh[j];
+                }
+                scores[t] = dot * invSqrtD;
+                if (scores[t] > peak) {
+                    peak = scores[t];
+                }
+            }
+            float sum = 0.0F;
+            for (int t = 0; t < T; ++t) {
+                scores[t] = std::exp(scores[t] - peak);
+                sum += scores[t];
+            }
+            const float invS = 1.0F / sum;
+            float *ah = att.data() + h * m.headDim;
+            for (int t = 0; t < T; ++t) {
+                const float w = scores[t] * invS;
+                const float *vh = kv.vBuf.data() + layerOff +
+                                  static_cast<size_t>(t) * m.dModel +
+                                  h * m.headDim;
+                for (int j = 0; j < m.headDim; ++j) {
+                    ah[j] += w * vh[j];
+                }
+            }
+        }
+
+        sc = quantizeVec(att.data(), m.dModel, xq.data());
+        b.wo.matvecI8(xq.data(), sc, tmp.data());
+        for (int i = 0; i < m.dModel; ++i) {
+            x[i] += tmp[i];
+        }
+
+        rmsnorm(x.data(), b.norm2.data(), m.dModel, tmp.data());
+        sc = quantizeVec(tmp.data(), m.dModel, xq.data());
+        b.wgate.matvecI8(xq.data(), sc, gate.data());
+        b.wup.matvecI8(xq.data(), sc, up.data());
+        for (int i = 0; i < m.ffn; ++i) {
+            const float g = gate[i];
+            gate[i] = (g / (1.0F + std::exp(-g))) * up[i];
+        }
+        sc = quantizeVec(gate.data(), m.ffn, xq.data());
+        b.wdown.matvecI8(xq.data(), sc, tmp.data());
+        for (int i = 0; i < m.dModel; ++i) {
+            x[i] += tmp[i];
+        }
+    }
+
+    kv.words.emplace_back(word);
+    kv.len = pos + 1;
+    rmsnorm(x.data(), m.normF.data(), m.dModel, kv.lastH.data());
+    sc = quantizeVec(kv.lastH.data(), m.dModel, xq.data());
+    m.projOut.matvecI8(xq.data(), sc, kv.lastQ.data());
+}
+
+void syncKVCache(const ModelData &m, KVCache &kv, StepScratch &scBuf,
+                 const std::vector<std::string> &targetWords) {
+    // Find longest common prefix between kv.words and targetWords
+    size_t common = 0;
+    const size_t maxCommon = std::min(kv.words.size(), targetWords.size());
+    while (common < maxCommon && kv.words[common] == targetWords[common]) {
+        ++common;
+    }
+    if (common == kv.words.size() && common == targetWords.size()) {
+        return; // Exact hit — ZERO Transformer work!
+    }
+    if (common == kv.words.size() && common < targetWords.size()) {
+        // Pure incremental extension — only run the newly committed words!
+        for (size_t i = common; i < targetWords.size(); ++i) {
+            runStep(m, kv, scBuf, targetWords[i]);
+        }
+        return;
+    }
+    // Otherwise reset and replay cleanly (typically <= 8 words, < 0.4 ms)
+    kv.reset();
+    const size_t start = targetWords.size() > 24 ? targetWords.size() - 24 : 0;
+    for (size_t i = start; i < targetWords.size(); ++i) {
+        runStep(m, kv, scBuf, targetWords[i]);
+    }
+}
+
+// =========================================================================
+// Per-Scope Living User State: L1 + L2 + L3a
+// =========================================================================
+struct L1Bucket {
+    int total = 0;
+    std::unordered_map<std::string, int> counts;
+};
+
+struct L1State {
+    std::array<std::unordered_map<std::string, L1Bucket>, 3> orders;
+    std::unordered_map<std::string, int, TransparentStrHash, TransparentStrEq>
+        wordClauses;
+    std::unordered_map<std::string, std::string, TransparentStrHash,
+                       TransparentStrEq>
+        phrasePinyin;
+
+    struct UndoItem {
+        int64_t commitId = 0;
+        std::vector<std::tuple<int, std::string, std::string>> transitions;
+        std::vector<std::string> words;
+        // (word, hadPrev, prevPinyin) for exact phrasePinyin rollback
+        std::vector<std::tuple<std::string, bool, std::string>> pyEdits;
+    };
+    std::vector<UndoItem> undoLog;
+
+    static std::string joinKey(std::span<const std::string> ws, size_t start,
+                               size_t len) {
+        std::string k;
+        for (size_t i = 0; i < len; ++i) {
+            if (i > 0) {
+                k.push_back('\x1f');
+            }
+            k += ws[start + i];
+        }
+        return k;
+    }
+
+    static bool keyContainsExactToken(std::string_view key,
+                                      std::string_view word) {
+        size_t pos = 0;
+        while (pos <= key.size()) {
+            const size_t sep = key.find('\x1f', pos);
+            const std::string_view tok =
+                (sep == std::string_view::npos) ? key.substr(pos)
+                                                : key.substr(pos, sep - pos);
+            if (tok == word) {
+                return true;
+            }
+            if (sep == std::string_view::npos) {
+                break;
+            }
+            pos = sep + 1;
+        }
+        return false;
+    }
+
+    static void halveBucket(L1Bucket &b) {
+        int newTotal = 0;
+        for (auto it = b.counts.begin(); it != b.counts.end();) {
+            it->second >>= 1;
+            if (it->second <= 0) {
+                it = b.counts.erase(it);
+            } else {
+                newTotal += it->second;
+                ++it;
+            }
+        }
+        b.total = newTotal;
+    }
+
+    void evictWeakestContext(std::unordered_map<std::string, L1Bucket> &map) {
+        if (map.size() < kMaxL1Contexts) {
+            return;
+        }
+        auto victim = map.end();
+        int minTotal = std::numeric_limits<int>::max();
+        for (auto it = map.begin(); it != map.end(); ++it) {
+            if (it->second.total < minTotal) {
+                minTotal = it->second.total;
+                victim = it;
+                if (minTotal <= 1) {
+                    break;
+                }
+            }
+        }
+        if (victim != map.end()) {
+            map.erase(victim);
+        }
+    }
+
+    void enforceWordClauseCap() {
+        if (wordClauses.size() <= kMaxL1WordClauses) {
+            return;
+        }
+        for (auto it = wordClauses.begin();
+             it != wordClauses.end() &&
+             wordClauses.size() > kMaxL1WordClauses * 7 / 8;) {
+            if (it->second <= 1) {
+                it = wordClauses.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (wordClauses.size() > kMaxL1WordClauses) {
+            for (auto it = wordClauses.begin(); it != wordClauses.end();) {
+                it->second >>= 1;
+                if (it->second <= 0) {
+                    it = wordClauses.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    void enforcePhrasePinyinCap() {
+        if (phrasePinyin.size() <= kMaxL1PhrasePinyin) {
+            return;
+        }
+        auto victim = phrasePinyin.end();
+        int minHits = std::numeric_limits<int>::max();
+        for (auto it = phrasePinyin.begin(); it != phrasePinyin.end(); ++it) {
+            auto wit = wordClauses.find(it->first);
+            const int h = (wit == wordClauses.end()) ? 0 : wit->second;
+            if (h < minHits) {
+                minHits = h;
+                victim = it;
+                if (minHits <= 1) {
+                    break;
+                }
+            }
+        }
+        if (victim != phrasePinyin.end()) {
+            phrasePinyin.erase(victim);
+        }
+    }
+
+    void observeTransition(std::span<const std::string> history,
+                           const std::string &nextWord,
+                           const std::string &nextPy, bool isOov,
+                           UndoItem &undo) {
+        // Store phrasePinyin ONLY for OOV phrases (in-vocab words already have
+        // static pinyins in ModelData), keeping the OOV cache lean & unpolluted.
+        if (isOov && !nextPy.empty()) {
+            auto pit = phrasePinyin.find(nextWord);
+            if (pit != phrasePinyin.end()) {
+                if (pit->second != nextPy) {
+                    undo.pyEdits.emplace_back(nextWord, true, pit->second);
+                    pit->second = nextPy;
+                }
+            } else {
+                enforcePhrasePinyinCap();
+                undo.pyEdits.emplace_back(nextWord, false, std::string{});
+                phrasePinyin[nextWord] = nextPy;
+            }
+        }
+        wordClauses[nextWord]++;
+        enforceWordClauseCap();
+        undo.words.push_back(nextWord);
+        const size_t n = history.size();
+        for (int ord = 1; ord <= 3; ++ord) {
+            if (n < static_cast<size_t>(ord)) {
+                break;
+            }
+            std::string key = joinKey(history, n - static_cast<size_t>(ord),
+                                      static_cast<size_t>(ord));
+            auto &map = orders[ord - 1];
+            if (map.size() >= kMaxL1Contexts && !map.contains(key)) {
+                evictWeakestContext(map);
+            }
+            auto &b = map[key];
+            if (b.total >= 256) {
+                halveBucket(b);
+            }
+            if (b.counts.size() >= kMaxL1Followers &&
+                !b.counts.contains(nextWord)) {
+                // Evict weakest follower instead of permanently freezing!
+                auto weak = b.counts.end();
+                int minC = std::numeric_limits<int>::max();
+                for (auto cit = b.counts.begin(); cit != b.counts.end();
+                     ++cit) {
+                    if (cit->second < minC) {
+                        minC = cit->second;
+                        weak = cit;
+                    }
+                }
+                if (weak != b.counts.end()) {
+                    if (minC > 2) {
+                        halveBucket(b);
+                    } else {
+                        b.total = std::max(0, b.total - weak->second);
+                        b.counts.erase(weak);
+                    }
+                }
+            }
+            if (b.counts.size() < kMaxL1Followers ||
+                b.counts.contains(nextWord)) {
+                b.counts[nextWord]++;
+                b.total++;
+                undo.transitions.emplace_back(ord - 1, std::move(key), nextWord);
+            }
+        }
+    }
+
+    void pushUndo(UndoItem &&item) {
+        undoLog.push_back(std::move(item));
+        if (undoLog.size() > 8) {
+            undoLog.erase(undoLog.begin());
+        }
+    }
+
+    bool undoLast(int64_t expectedCommitId = 0) {
+        if (undoLog.empty()) {
+            return false;
+        }
+        if (expectedCommitId != 0 &&
+            undoLog.back().commitId != expectedCommitId) {
+            return false;
+        }
+        auto item = std::move(undoLog.back());
+        undoLog.pop_back();
+        for (const auto &[oi, key, nxt] : item.transitions) {
+            auto it = orders[oi].find(key);
+            if (it == orders[oi].end()) {
+                continue;
+            }
+            auto cit = it->second.counts.find(nxt);
+            if (cit != it->second.counts.end()) {
+                if (--cit->second <= 0) {
+                    it->second.counts.erase(cit);
+                }
+                it->second.total = std::max(0, it->second.total - 1);
+                if (it->second.total == 0) {
+                    orders[oi].erase(it);
+                }
+            }
+        }
+        for (const auto &w : item.words) {
+            auto wit = wordClauses.find(w);
+            if (wit != wordClauses.end() && --wit->second <= 0) {
+                wordClauses.erase(wit);
+            }
+        }
+        for (auto it = item.pyEdits.rbegin(); it != item.pyEdits.rend(); ++it) {
+            const auto &[w, hadPrev, prevPy] = *it;
+            if (hadPrev) {
+                phrasePinyin[w] = prevPy;
+            } else {
+                phrasePinyin.erase(w);
+            }
+        }
+        return true;
+    }
+
+    void forget(std::string_view word) {
+        std::string w(word);
+        wordClauses.erase(w);
+        phrasePinyin.erase(w);
+        for (int oi = 0; oi < 3; ++oi) {
+            for (auto it = orders[oi].begin(); it != orders[oi].end();) {
+                if (keyContainsExactToken(it->first, word)) {
+                    it = orders[oi].erase(it);
+                    continue;
+                }
+                auto cit = it->second.counts.find(w);
+                if (cit != it->second.counts.end()) {
+                    it->second.total =
+                        std::max(0, it->second.total - cit->second);
+                    it->second.counts.erase(cit);
+                    if (it->second.total == 0) {
+                        it = orders[oi].erase(it);
+                        continue;
+                    }
+                }
+                ++it;
+            }
+        }
+    }
+
+    size_t approxBytes() const {
+        size_t b = 0;
+        for (int oi = 0; oi < 3; ++oi) {
+            b += orders[oi].size() * 96;
+        }
+        return b + wordClauses.size() * 48 + phrasePinyin.size() * 64;
+    }
+};
+
+struct L2State {
+    int dim = 128;
+    int size = 0;
+    int ptr = 0;
+    int step = 0;
+    std::vector<int8_t> keys; // [kL2Cap * dim]
+    std::vector<int32_t> targetId;
+    std::vector<uint8_t> active;
+    std::vector<int64_t> commitId;
+    std::vector<int32_t> ts;
+    std::vector<std::string> text;
+    std::vector<std::string> pinyin;
+    std::vector<std::string> initials;
+    std::unordered_map<std::string, int, TransparentStrHash, TransparentStrEq>
+        phraseCounts;
+
+    void init(int d) {
+        dim = d;
+        size = ptr = step = 0;
+        keys.assign(static_cast<size_t>(kL2Cap) * dim, 0);
+        targetId.assign(kL2Cap, -1);
+        active.assign(kL2Cap, 0);
+        commitId.assign(kL2Cap, -1);
+        ts.assign(kL2Cap, 0);
+        text.assign(kL2Cap, {});
+        pinyin.assign(kL2Cap, {});
+        initials.assign(kL2Cap, {});
+        phraseCounts.clear();
+    }
+
+    void observe(const float *q, const std::string &txt, int tid, float baseP,
+                 int64_t cid, const std::string &py,
+                 const std::string &inits = {}) {
+        ++step;
+        if (txt.empty()) {
+            return;
+        }
+        const bool isOov = (tid <= 0);
+        if (!isOov && baseP >= kL2SurpriseThresh) {
+            return;
+        }
+        float norm2 = 1e-8F;
+        for (int i = 0; i < dim; ++i) {
+            norm2 += q[i] * q[i];
+        }
+        const float inv = 127.0F / std::sqrt(norm2);
+        const int idx = ptr;
+        if (active[idx] && !text[idx].empty()) {
+            auto it = phraseCounts.find(text[idx]);
+            if (it != phraseCounts.end() && --it->second <= 0) {
+                phraseCounts.erase(it);
+            }
+        }
+        int8_t *dst = keys.data() + static_cast<size_t>(idx) * dim;
+        for (int i = 0; i < dim; ++i) {
+            dst[i] = static_cast<int8_t>(
+                std::clamp(static_cast<int>(std::lrintf(q[i] * inv)), -127, 127));
+        }
+        targetId[idx] = isOov ? -1 : tid;
+        active[idx] = 1;
+        commitId[idx] = cid;
+        ts[idx] = step;
+        text[idx] = txt;
+        pinyin[idx] = py;
+        initials[idx] = inits;
+        phraseCounts[txt]++;
+        ptr = (ptr + 1) % kL2Cap;
+        if (size < kL2Cap) {
+            ++size;
+        }
+    }
+
+    void undoCommit(int64_t cid) {
+        for (int i = 0; i < size; ++i) {
+            if (active[i] && commitId[i] == cid) {
+                active[i] = 0;
+                auto it = phraseCounts.find(text[i]);
+                if (it != phraseCounts.end() && --it->second <= 0) {
+                    phraseCounts.erase(it);
+                }
+                text[i].clear();
+                pinyin[i].clear();
+                initials[i].clear();
+            }
+        }
+    }
+
+    void forget(std::string_view w) {
+        phraseCounts.erase(std::string(w));
+        for (int i = 0; i < size; ++i) {
+            if (active[i] && text[i] == w) {
+                active[i] = 0;
+                text[i].clear();
+                pinyin[i].clear();
+                initials[i].clear();
+            }
+        }
+    }
+
+    // Returns (inVocabDist {wid -> prob}, oovDist {text -> prob}, gateLambda)
+    float query(
+        const float *q, std::string_view pyPrefix, float simFloor,
+        float simMid, float maxLam,
+        const std::unordered_set<std::string, TransparentStrHash,
+                                 TransparentStrEq> &blocked,
+        std::unordered_map<int, float> &outVocab,
+        std::unordered_map<std::string, float> &outOov) const {
+        if (size == 0 || (pyPrefix.empty() && size < 2)) {
+            return 0.0F;
+        }
+        std::vector<int8_t> qq(static_cast<size_t>(dim));
+        float norm2 = 1e-8F;
+        for (int i = 0; i < dim; ++i) {
+            norm2 += q[i] * q[i];
+        }
+        const float inv = 127.0F / std::sqrt(norm2);
+        for (int i = 0; i < dim; ++i) {
+            qq[i] = static_cast<int8_t>(
+                std::clamp(static_cast<int>(std::lrintf(q[i] * inv)), -127, 127));
+        }
+        constexpr float kScale = 1.0F / (127.0F * 127.0F);
+        std::vector<std::pair<float, int>> hits;
+        hits.reserve(32);
+        const bool allowJianpin = pyPrefix.size() >= 2;
+        for (int i = 0; i < size; ++i) {
+            if (!active[i] || text[i].empty() || blocked.contains(text[i])) {
+                continue;
+            }
+            if (!pyPrefix.empty()) {
+                const bool matchFull = pinyin[i].starts_with(pyPrefix);
+                const bool matchJp =
+                    allowJianpin && !initials[i].empty() &&
+                    initials[i].starts_with(pyPrefix);
+                if (!matchFull && !matchJp) {
+                    continue;
+                }
+            }
+            if (pyPrefix.empty() && targetId[i] < 0) {
+                auto it = phraseCounts.find(text[i]);
+                if (it == phraseCounts.end() || it->second < 2) {
+                    continue;
+                }
+            }
+            const int8_t *row = keys.data() + static_cast<size_t>(i) * dim;
+            const float sim =
+                static_cast<float>(dotI8(row, qq.data(), dim)) * kScale;
+            if (sim >= simFloor) {
+                hits.emplace_back(sim, i);
+            }
+        }
+        if (hits.empty()) {
+            return 0.0F;
+        }
+        constexpr size_t kTopK = 24;
+        if (hits.size() > kTopK) {
+            std::partial_sort(hits.begin(), hits.begin() + kTopK, hits.end(),
+                              [](const auto &a, const auto &b) {
+                                  return a.first > b.first;
+                              });
+            hits.resize(kTopK);
+        } else {
+            std::sort(hits.begin(), hits.end(),
+                      [](const auto &a, const auto &b) {
+                          return a.first > b.first;
+                      });
+        }
+        const float maxSim = hits.front().first;
+        float peak = -1e30F;
+        std::vector<float> weights(hits.size());
+        for (size_t i = 0; i < hits.size(); ++i) {
+            const float age =
+                static_cast<float>(std::max(0, step - ts[hits[i].second]));
+            weights[i] = hits[i].first * 14.0F - age / 20000.0F;
+            if (weights[i] > peak) {
+                peak = weights[i];
+            }
+        }
+        float sum = 0.0F;
+        for (float &w : weights) {
+            w = std::exp(w - peak);
+            sum += w;
+        }
+        const float invS = 1.0F / sum;
+        for (size_t i = 0; i < hits.size(); ++i) {
+            const int slot = hits[i].second;
+            const float p = weights[i] * invS;
+            if (targetId[slot] > 0) {
+                outVocab[targetId[slot]] += p;
+            } else {
+                outOov[text[slot]] += p;
+            }
+        }
+        // Explicit typed pinyin prefix is independent user intent; no episode-count
+        // warmup needed (even a brand-new user can recall a newly learned project
+        // name immediately on key 1). Zero-key still warms up gently unless OOV
+        // already reached >=2 confirmations.
+        const float warmup = (!pyPrefix.empty() || !outOov.empty())
+                                 ? 1.0F
+                                 : std::min(1.0F, static_cast<float>(size) / 64.0F);
+        return warmup * maxLam /
+               (1.0F + std::exp(-12.0F * (maxSim - simMid)));
+    }
+
+    size_t activeCount() const {
+        size_t n = 0;
+        for (int i = 0; i < size; ++i) {
+            n += active[i];
+        }
+        return n;
+    }
+
+    size_t approxBytes() const {
+        return keys.size() + static_cast<size_t>(size) * 40;
+    }
+};
+
+struct L3aState {
+    int dModel = 192;
+    int dEmb = 128;
+    int seenTokens = 0;
+    int updates = 0;
+    std::vector<float> A; // [kRank * dModel]
+    std::vector<float> B; // [dEmb * kRank]
+    std::vector<float> dU; // [dEmb]
+    std::unordered_map<int, float> bUser;
+    std::unordered_map<int, int> wordHits;
+
+    struct Snapshot {
+        bool valid = false;
+        int64_t commitId = 0;
+        int seenTokens = 0;
+        int prevUpdates = 0;
+        std::vector<float> A, B, dU;
+        // (wid, hadBias, prevBias, prevHits) for all words touched in this commit
+        std::vector<std::tuple<int, bool, float, int>> touchedWords;
+    } undoSnap;
+
+    void beginCommitSnapshot(int64_t cid) {
+        undoSnap.valid = true;
+        undoSnap.commitId = cid;
+        undoSnap.seenTokens = seenTokens;
+        undoSnap.prevUpdates = updates;
+        undoSnap.A = A;
+        undoSnap.B = B;
+        undoSnap.dU = dU;
+        undoSnap.touchedWords.clear();
+    }
+
+    void recordTouchedWordForUndo(int wid) {
+        if (!undoSnap.valid || wid < 0) {
+            return;
+        }
+        for (const auto &t : undoSnap.touchedWords) {
+            if (std::get<0>(t) == wid) {
+                return;
+            }
+        }
+        auto bit = bUser.find(wid);
+        auto hit = wordHits.find(wid);
+        undoSnap.touchedWords.emplace_back(
+            wid, bit != bUser.end(),
+            bit != bUser.end() ? bit->second : 0.0F,
+            hit != wordHits.end() ? hit->second : 0);
+    }
+
+    void evictWeakestBUser() {
+        if (bUser.size() < kMaxL3aBUser) {
+            return;
+        }
+        auto victim = bUser.end();
+        float minAbs = 1e30F;
+        for (auto it = bUser.begin(); it != bUser.end(); ++it) {
+            const float a = std::fabs(it->second);
+            if (a < minAbs) {
+                minAbs = a;
+                victim = it;
+            }
+        }
+        if (victim != bUser.end()) {
+            recordTouchedWordForUndo(victim->first);
+            bUser.erase(victim);
+        }
+    }
+
+    void init(int dm, int de) {
+        dModel = dm;
+        dEmb = de;
+        seenTokens = 0;
+        updates = 0;
+        A.resize(static_cast<size_t>(kRank) * dm);
+        B.assign(static_cast<size_t>(de) * kRank, 0.0F);
+        dU.assign(static_cast<size_t>(de), 0.0F);
+        bUser.clear();
+        wordHits.clear();
+        undoSnap = {};
+        const float scale = 1.0F / std::sqrt(static_cast<float>(dm));
+        uint32_t st = 374U;
+        for (float &v : A) {
+            st = st * 1664525U + 1013904223U;
+            v = ((static_cast<float>(st >> 8) / static_cast<float>(1U << 24)) *
+                     2.0F -
+                 1.0F) *
+                scale;
+        }
+    }
+
+    inline float warmupGain() const {
+        return static_cast<float>(seenTokens) /
+               (static_cast<float>(seenTokens) + kWarmupTokens);
+    }
+
+    void adaptQuery(const float *h, const float *qBase, float *qOut) const {
+        const float gain = warmupGain();
+        if (gain < 1e-4F) {
+            std::copy(qBase, qBase + dEmb, qOut);
+            return;
+        }
+        std::array<float, kRank> mid{};
+        for (int r = 0; r < kRank; ++r) {
+            float acc = 0.0F;
+            const float *ar = A.data() + static_cast<size_t>(r) * dModel;
+            for (int j = 0; j < dModel; ++j) {
+                acc += ar[j] * h[j];
+            }
+            mid[r] = acc;
+        }
+        float qn2 = 1e-8F;
+        float dn2 = 1e-12F;
+        std::vector<float> dq(static_cast<size_t>(dEmb));
+        for (int i = 0; i < dEmb; ++i) {
+            float acc = dU[i];
+            const float *bi = B.data() + static_cast<size_t>(i) * kRank;
+            for (int r = 0; r < kRank; ++r) {
+                acc += bi[r] * mid[r];
+            }
+            dq[i] = acc * gain;
+            qn2 += qBase[i] * qBase[i];
+            dn2 += dq[i] * dq[i];
+        }
+        const float clampSc =
+            std::min(1.0F, (kMaxDeltaRatio * std::sqrt(qn2)) / std::sqrt(dn2));
+        for (int i = 0; i < dEmb; ++i) {
+            qOut[i] = qBase[i] + dq[i] * clampSc;
+        }
+    }
+
+    inline float wordBias(int wid) const {
+        auto it = bUser.find(wid);
+        if (it == bUser.end()) {
+            return 0.0F;
+        }
+        float b = it->second;
+        if (b > 0.0F) {
+            auto hitIt = wordHits.find(wid);
+            const float c =
+                (hitIt == wordHits.end()) ? 0.0F : static_cast<float>(hitIt->second);
+            b *= c / (c + 2.0F);
+        }
+        b *= warmupGain();
+        if (wid == 0) {
+            b = std::clamp(b, -0.8F, 0.8F);
+        }
+        return b;
+    }
+
+    // Closed-form online CE gradient step using Top-64 + target softmax expectation!
+    void onlineStep(const ModelData &m, const float *h, const float *qBase,
+                    int targetId) {
+        if (targetId < 0 || targetId >= m.unkId) {
+            return;
+        }
+        recordTouchedWordForUndo(targetId);
+
+        ++seenTokens;
+        ++updates;
+        wordHits[targetId]++;
+
+        std::vector<float> qAdapt(static_cast<size_t>(dEmb));
+        adaptQuery(h, qBase, qAdapt.data());
+
+        // Fast Top-64 + target expectation over Top-1024 frequent words (~0.04 ms!)
+        std::vector<int8_t> qq(static_cast<size_t>(dEmb));
+        const float qSc = quantizeVec(qAdapt.data(), dEmb, qq.data());
+        const int scanN = std::min(1024, m.unkId);
+        std::vector<std::pair<float, int>> top;
+        top.reserve(static_cast<size_t>(scanN) + 1);
+        bool hasTarget = false;
+        for (int i = 0; i < scanN; ++i) {
+            const float z =
+                m.effEmb.dotRowI8(i, qq.data(), qSc) + m.outBias[i] + wordBias(i);
+            top.emplace_back(z, i);
+            if (i == targetId) {
+                hasTarget = true;
+            }
+        }
+        if (!hasTarget) {
+            const float z = m.effEmb.dotRowI8(targetId, qq.data(), qSc) +
+                            m.outBias[targetId] + wordBias(targetId);
+            top.emplace_back(z, targetId);
+        }
+        constexpr size_t kExpK = 64;
+        if (top.size() > kExpK) {
+            std::partial_sort(top.begin(), top.begin() + kExpK, top.end(),
+                              [](const auto &a, const auto &b) {
+                                  return a.first > b.first;
+                              });
+            // Keep target inside the top-k expectation set
+            bool targetInTop = false;
+            for (size_t i = 0; i < kExpK; ++i) {
+                if (top[i].second == targetId) {
+                    targetInTop = true;
+                    break;
+                }
+            }
+            if (!targetInTop) {
+                const float z = m.effEmb.dotRowI8(targetId, qq.data(), qSc) +
+                                m.outBias[targetId] + wordBias(targetId);
+                top[kExpK - 1] = {z, targetId};
+            }
+            top.resize(kExpK);
+        }
+        float peak = -1e30F;
+        for (const auto &[z, _] : top) {
+            peak = std::max(peak, z);
+        }
+        float sum = 0.0F;
+        for (auto &[z, _] : top) {
+            z = std::exp(z - peak);
+            sum += z;
+        }
+        const float invS = 1.0F / sum;
+        std::vector<float> expEmb(static_cast<size_t>(dEmb), 0.0F);
+        std::vector<float> rowBuf(static_cast<size_t>(dEmb));
+        float pTarget = 0.0F;
+        for (const auto &[wRaw, wid] : top) {
+            const float p = wRaw * invS;
+            if (wid == targetId) {
+                pTarget = p;
+            }
+            m.effEmb.rowDequant(wid, rowBuf.data());
+            for (int j = 0; j < dEmb; ++j) {
+                expEmb[j] += p * rowBuf[j];
+            }
+        }
+        m.effEmb.rowDequant(targetId, rowBuf.data());
+
+        const float wg = warmupGain();
+        const float lr =
+            kL3Lr * (0.25F + 0.75F * std::min(1.0F, static_cast<float>(seenTokens) /
+                                                        kWarmupTokens));
+        std::vector<float> gq(static_cast<size_t>(dEmb));
+        float gNorm2 = 0.0F;
+        for (int j = 0; j < dEmb; ++j) {
+            gq[j] = expEmb[j] - rowBuf[j];
+            gNorm2 += gq[j] * gq[j];
+        }
+        const float clip = (gNorm2 > 1.0F) ? (1.0F / std::sqrt(gNorm2)) : 1.0F;
+        for (float &v : gq) {
+            v *= lr * clip;
+        }
+
+        std::array<float, kRank> mid{};
+        for (int r = 0; r < kRank; ++r) {
+            float acc = 0.0F;
+            const float *ar = A.data() + static_cast<size_t>(r) * dModel;
+            for (int j = 0; j < dModel; ++j) {
+                acc += ar[j] * h[j];
+            }
+            mid[r] = acc;
+        }
+        std::array<float, kRank> gMid{};
+        for (int r = 0; r < kRank; ++r) {
+            float g = 0.0F;
+            for (int i = 0; i < dEmb; ++i) {
+                float &bRef = B[static_cast<size_t>(i) * kRank + r];
+                g += bRef * gq[i];
+                bRef = bRef * kL3Decay - gq[i] * mid[r];
+            }
+            gMid[r] = g;
+        }
+        // Scale A's weight decay by warmupGain so random projection A does NOT
+        // collapse toward zero during the 2000-token cold-start warmup while B~0!
+        const float aDecay = 1.0F - (1.0F - kL3Decay) * wg;
+        for (int r = 0; r < kRank; ++r) {
+            float *ar = A.data() + static_cast<size_t>(r) * dModel;
+            for (int j = 0; j < dModel; ++j) {
+                ar[j] = ar[j] * aDecay - gMid[r] * h[j];
+            }
+        }
+        for (int i = 0; i < dEmb; ++i) {
+            dU[i] = dU[i] * kL3Decay - gq[i];
+        }
+
+        // Update sparse personal word bias (bounded, evicts weakest at 4,096)
+        if (bUser.size() >= kMaxL3aBUser && !bUser.contains(targetId)) {
+            evictWeakestBUser();
+        }
+        {
+            float &bt = bUser[targetId];
+            bt = std::clamp(bt * kL3Decay + lr * 1.5F * (1.0F - pTarget), -2.5F,
+                            2.5F);
+        }
+        for (const auto &[wRaw, wid] : top) {
+            if (wid == targetId) {
+                continue;
+            }
+            auto it = bUser.find(wid);
+            if (it != bUser.end()) {
+                recordTouchedWordForUndo(wid);
+                it->second = std::clamp(
+                    it->second * kL3Decay - lr * 1.2F * (wRaw * invS), -2.5F,
+                    2.5F);
+            }
+        }
+    }
+
+    bool undoLast(int64_t expectedCommitId = 0) {
+        if (!undoSnap.valid) {
+            return false;
+        }
+        if (expectedCommitId != 0 && undoSnap.commitId != expectedCommitId) {
+            return false;
+        }
+        seenTokens = undoSnap.seenTokens;
+        updates = undoSnap.prevUpdates;
+        A = std::move(undoSnap.A);
+        B = std::move(undoSnap.B);
+        dU = std::move(undoSnap.dU);
+        for (const auto &[wid, hadBias, prevBias, prevHits] :
+             undoSnap.touchedWords) {
+            if (prevHits == 0) {
+                wordHits.erase(wid);
+            } else {
+                wordHits[wid] = prevHits;
+            }
+            if (!hadBias) {
+                bUser.erase(wid);
+            } else {
+                bUser[wid] = prevBias;
+            }
+        }
+        undoSnap.touchedWords.clear();
+        undoSnap.valid = false;
+        return true;
+    }
+
+    void forgetWordId(int wid) {
+        bUser.erase(wid);
+        wordHits.erase(wid);
+    }
+
+    size_t approxBytes() const {
+        return (A.size() + B.size() + dU.size()) * sizeof(float) +
+               bUser.size() * 24 + wordHits.size() * 16;
+    }
+};
+
+struct ScopeState {
+    uint64_t lastTouch = 0;
+    L1State l1;
+    L2State l2;
+    L3aState l3a;
+};
+
+struct ScopeKey {
+    std::string app;
+    int role = 0;
+    bool operator==(const ScopeKey &o) const {
+        return role == o.role && app == o.app;
+    }
+};
+
+struct ScopeKeyHash {
+    size_t operator()(const ScopeKey &k) const {
+        return std::hash<std::string>{}(k.app) ^
+               (static_cast<size_t>(k.role) * 2654435761ULL);
+    }
+};
+
+template <class T>
+bool writePod(std::ostream &out, const T &v) {
+    return static_cast<bool>(
+        out.write(reinterpret_cast<const char *>(&v), sizeof(T)));
+}
+
+template <class T>
+bool readPod(std::istream &in, T &v) {
+    return static_cast<bool>(
+        in.read(reinterpret_cast<char *>(&v), sizeof(T)));
+}
+
+bool writeStr(std::ostream &out, const std::string &s) {
+    const uint16_t n = static_cast<uint16_t>(std::min<size_t>(s.size(), 65535));
+    return writePod(out, n) &&
+           (n == 0 || static_cast<bool>(out.write(s.data(), n)));
+}
+
+bool readStr(std::istream &in, std::string &s) {
+    uint16_t n = 0;
+    if (!readPod(in, n)) {
+        return false;
+    }
+    s.resize(n);
+    return n == 0 || static_cast<bool>(in.read(s.data(), n));
+}
+
+} // namespace
+
+struct PinyinLivingModel::Impl {
+    std::mutex loadMu;
+    std::thread loaderThread;
+    std::atomic<bool> loading{false};
+    std::atomic<bool> ready{false};
+    std::shared_ptr<const ModelData> model;
+
+    mutable KVCache kv;
+    mutable StepScratch scratch;
+    mutable bool kvInited = false;
+    mutable ScopeKey lastScope{};
+    mutable uint64_t lastEventSec = 0;
+
+    int64_t nextCommitId = 1;
+    int64_t lastCommitId = 0;
+    mutable ModelFingerprint loadedFp{};
+    mutable bool reconciledWithModel = false;
+    std::unordered_set<std::string, TransparentStrHash, TransparentStrEq>
+        blockedWords;
+    mutable std::unordered_map<ScopeKey, ScopeState, ScopeKeyHash> scopes;
+
+    ~Impl() {
+        if (loaderThread.joinable()) {
+            loaderThread.join();
+        }
+    }
+
+    void reconcileWithModel(const ModelData &m) const {
+        if (reconciledWithModel) {
+            return;
+        }
+        reconciledWithModel = true;
+        const bool fpMismatch = loadedFp.valid() && (loadedFp != m.fp);
+        for (auto &[_, st] : scopes) {
+            const bool dimMismatch =
+                (st.l2.dim != m.dEmb) || (st.l3a.dModel != m.dModel) ||
+                (st.l3a.dEmb != m.dEmb);
+            if (fpMismatch || dimMismatch) {
+                // Model asset upgraded or changed vocab: preserve text-keyed L1
+                // and safely re-initialize vector spaces to prevent OOB access.
+                st.l2.init(m.dEmb);
+                st.l3a.init(m.dModel, m.dEmb);
+            } else {
+                // Reconstruct any missing L2 initials (e.g. migrated from v1)
+                if (st.l2.initials.size() != st.l2.text.size()) {
+                    st.l2.initials.resize(st.l2.text.size());
+                }
+                for (int i = 0; i < st.l2.size; ++i) {
+                    if (!st.l2.active[i] || !st.l2.initials[i].empty()) {
+                        continue;
+                    }
+                    const int tid = st.l2.targetId[i];
+                    if (tid > 0 && tid < m.unkId) {
+                        st.l2.initials[i] = m.wordInitials[tid];
+                    } else if (auto pit = st.l1.phrasePinyin.find(st.l2.text[i]);
+                               pit != st.l1.phrasePinyin.end()) {
+                        st.l2.initials[i] = extractPinyinInitials(pit->second);
+                    }
+                }
+                // Apply any blockedWords recorded before async model load finished
+                for (const auto &bw : blockedWords) {
+                    const int wid = m.lookupWord(bw);
+                    if (wid > 0 && wid < m.unkId) {
+                        st.l3a.forgetWordId(wid);
+                    }
+                }
+            }
+        }
+        loadedFp = m.fp;
+    }
+
+    std::shared_ptr<const ModelData> getModel() const {
+        if (!ready.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        if (model) {
+            reconcileWithModel(*model);
+        }
+        return model;
+    }
+
+    void ensureKV(const ModelData &m) const {
+        if (!kvInited) {
+            kv.init(m);
+            kvInited = true;
+        }
+        scratch.ensure(m);
+    }
+
+    static ScopeKey normalizeScope(const Context &ctx) {
+        return {ctx.app.empty() ? "*" : ctx.app, ctx.role};
+    }
+
+    ScopeState &getOrCreateScope(const ModelData &m, const ScopeKey &key,
+                                 uint64_t now) {
+        auto it = scopes.find(key);
+        if (it != scopes.end()) {
+            it->second.lastTouch = now;
+            return it->second;
+        }
+        if (scopes.size() >= kMaxScopes) {
+            // Token-weighted eviction: preserve deeply trained apps over
+            // one-off transient apps while never evicting shared "*".
+            auto victim = scopes.end();
+            double worstScore = std::numeric_limits<double>::max();
+            for (auto sit = scopes.begin(); sit != scopes.end(); ++sit) {
+                if (sit->first.app == "*") {
+                    continue;
+                }
+                const double activity =
+                    static_cast<double>(sit->second.l3a.seenTokens) +
+                    static_cast<double>(sit->second.l2.activeCount()) * 4.0;
+                const double score =
+                    static_cast<double>(sit->second.lastTouch) +
+                    std::log1p(activity) * 86400.0;
+                if (score < worstScore) {
+                    worstScore = score;
+                    victim = sit;
+                }
+            }
+            if (victim != scopes.end()) {
+                scopes.erase(victim);
+            }
+        }
+        auto &st = scopes[key];
+        st.lastTouch = now;
+        st.l2.init(m.dEmb);
+        st.l3a.init(m.dModel, m.dEmb);
+        return st;
+    }
+
+    const ScopeState *findScope(const ScopeKey &key) const {
+        auto it = scopes.find(key);
+        return it == scopes.end() ? nullptr : &it->second;
+    }
+
+    // Read-only shared "*" L3a fallback for cold isolated scopes (never leaks
+    // isolated data back into "*").
+    const ScopeState *findSharedL3aFallback(const ScopeKey &key) const {
+        if (key.app == "*") {
+            return nullptr;
+        }
+        if (const auto *s = findScope({"*", key.role})) {
+            if (s->l3a.seenTokens > 0) {
+                return s;
+            }
+        }
+        if (key.role != 0) {
+            if (const auto *s = findScope({"*", 0})) {
+                if (s->l3a.seenTokens > 0) {
+                    return s;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    void adaptQueryWithFallback(const ModelData &m, const ScopeKey &scopeKey,
+                                const ScopeState *st, const float *h,
+                                const float *qBase, float *qOut,
+                                const ScopeState *&outSharedFb,
+                                float &outFbWeight) const {
+        outSharedFb = nullptr;
+        outFbWeight = 0.0F;
+        if (st) {
+            st->l3a.adaptQuery(h, qBase, qOut);
+        } else {
+            std::copy(qBase, qBase + m.dEmb, qOut);
+        }
+        const float localGain = st ? st->l3a.warmupGain() : 0.0F;
+        if (localGain < 0.85F) {
+            if (const auto *fb = findSharedL3aFallback(scopeKey)) {
+                const float fbW = (1.0F - localGain) * 0.65F;
+                if (fbW > 0.05F && fb->l3a.warmupGain() > 0.05F) {
+                    std::vector<float> qShared(static_cast<size_t>(m.dEmb));
+                    fb->l3a.adaptQuery(h, qBase, qShared.data());
+                    for (int i = 0; i < m.dEmb; ++i) {
+                        qOut[i] += fbW * (qShared[i] - qBase[i]);
+                    }
+                    outSharedFb = fb;
+                    outFbWeight = fbW;
+                }
+            }
+        }
+    }
+
+    uint64_t observeSegmentsInternal(
+        const Context &ctx, std::span<const std::string> priorWords,
+        std::span<const std::pair<std::string, std::string>> segsWithPy,
+        bool isPredictionPick) {
+        auto m = getModel();
+        if (!m || ctx.role == 1 || segsWithPy.empty()) {
+            return 0;
+        }
+        const auto scopeKey = normalizeScope(ctx);
+        ensureKV(*m);
+
+        // Reset sequence on app/role change or long pause (> 45s)
+        if (scopeKey != lastScope ||
+            (lastEventSec > 0 && ctx.now > lastEventSec + kSequenceTimeoutSec)) {
+            kv.reset();
+        }
+        lastScope = scopeKey;
+        lastEventSec = ctx.now;
+
+        // Build prior context token sequence
+        std::vector<std::string> contextTokens;
+        if (priorWords.empty()) {
+            kv.reset();
+        } else {
+            contextTokens.reserve(priorWords.size() + 4);
+            for (const auto &pw : priorWords) {
+                auto segs = m->segmentForLiving(pw);
+                for (auto &s : segs) {
+                    contextTokens.push_back(std::move(s));
+                }
+            }
+            syncKVCache(*m, kv, scratch, contextTokens);
+        }
+
+        auto &st = getOrCreateScope(*m, scopeKey, ctx.now);
+        const int64_t cid = nextCommitId++;
+        lastCommitId = cid;
+        L1State::UndoItem l1Undo;
+        l1Undo.commitId = cid;
+
+        if (isPredictionPick) {
+            // Prediction picks do NOT update L3a: invalidate any earlier L3a
+            // snapshot so undoing this click never clobbers the prior typed commit!
+            st.l3a.undoSnap.valid = false;
+        } else {
+            st.l3a.beginCommitSnapshot(cid);
+        }
+
+        for (size_t si = 0; si < segsWithPy.size(); ++si) {
+            const auto &w = segsWithPy[si].first;
+            if (w.empty()) {
+                continue;
+            }
+            if (blockedWords.contains(w)) {
+                runStep(*m, kv, scratch, w);
+                continue;
+            }
+            const int wid = m->lookupWord(w);
+            const bool isInVocab = (wid > 0 && wid < m->unkId);
+            std::string segPy = segsWithPy[si].second;
+            if (segPy.empty() && isInVocab) {
+                segPy = m->pinyins[wid];
+            }
+            const std::string segStripPy = stripPinyin(segPy);
+            const std::string segInits =
+                isInVocab ? m->wordInitials[wid] : extractPinyinInitials(segPy);
+
+            // Learn transition FROM current context -> w (only if >= 1 prior word)
+            if (!kv.words.empty()) {
+                float p0 = 0.0F;
+                if (isInVocab) {
+                    const float qSc =
+                        quantizeVec(kv.lastQ.data(), m->dEmb, scratch.qq.data());
+                    const float zT =
+                        m->effEmb.dotRowI8(wid, scratch.qq.data(), qSc) +
+                        m->outBias[wid];
+                    float peak = zT;
+                    std::array<float, 128> zTop{};
+                    for (int i = 0; i < 128; ++i) {
+                        zTop[i] =
+                            m->effEmb.dotRowI8(i, scratch.qq.data(), qSc) +
+                            m->outBias[i];
+                        if (zTop[i] > peak) {
+                            peak = zTop[i];
+                        }
+                    }
+                    float denom = (wid >= 128) ? std::exp(zT - peak) : 0.0F;
+                    for (float z : zTop) {
+                        denom += std::exp(z - peak);
+                    }
+                    p0 = std::exp(zT - peak) / std::max(denom, 1e-6F);
+                }
+
+                st.l1.observeTransition(kv.words, w, segPy, !isInVocab, l1Undo);
+
+                // Never self-feed prediction clicks into L2/L3a neural weights!
+                if (!isPredictionPick) {
+                    st.l2.observe(kv.lastQ.data(), w, isInVocab ? wid : -1, p0,
+                                  cid, segStripPy, segInits);
+                    if (isInVocab) {
+                        st.l3a.onlineStep(*m, kv.lastH.data(), kv.lastQ.data(),
+                                          wid);
+                    }
+                }
+            }
+            // Advance KV-Cache with the committed token!
+            runStep(*m, kv, scratch, w);
+        }
+        st.l1.pushUndo(std::move(l1Undo));
+        return static_cast<uint64_t>(cid);
+    }
+};
+
+PinyinLivingModel::PinyinLivingModel() : d_(std::make_unique<Impl>()) {}
+PinyinLivingModel::~PinyinLivingModel() = default;
+
+void PinyinLivingModel::loadModelAsync(const std::string &path) {
+    if (path.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(d_->loadMu);
+    if (d_->ready.load(std::memory_order_acquire) ||
+        d_->loading.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (d_->loaderThread.joinable()) {
+        d_->loaderThread.join();
+    }
+    d_->reconciledWithModel = false;
+    d_->loading.store(true, std::memory_order_release);
+    d_->loaderThread = std::thread([this, path]() {
+        auto data = std::make_shared<ModelData>();
+        if (data->loadFromFile(path)) {
+            d_->model = std::move(data);
+            d_->ready.store(true, std::memory_order_release);
+        }
+        d_->loading.store(false, std::memory_order_release);
+    });
+}
+
+bool PinyinLivingModel::loadModelSync(const std::string &path) {
+    std::lock_guard<std::mutex> lock(d_->loadMu);
+    if (d_->loaderThread.joinable()) {
+        d_->loaderThread.join();
+    }
+    auto data = std::make_shared<ModelData>();
+    if (!data->loadFromFile(path)) {
+        return false;
+    }
+    d_->model = std::move(data);
+    d_->reconciledWithModel = false;
+    d_->reconcileWithModel(*d_->model);
+    d_->ready.store(true, std::memory_order_release);
+    d_->loading.store(false, std::memory_order_release);
+    return true;
+}
+
+bool PinyinLivingModel::isReady() const {
+    return d_->ready.load(std::memory_order_acquire);
+}
+
+void PinyinLivingModel::breakSequence() { d_->kv.reset(); }
+
+uint64_t PinyinLivingModel::observeCommit(
+    const Context &ctx, std::span<const std::string> priorWords,
+    std::string_view committedText, std::string_view targetPinyin,
+    bool isPredictionPick) {
+    auto m = d_->getModel();
+    if (!m || ctx.role == 1 || committedText.empty()) {
+        return 0;
+    }
+    auto committedSegs = m->segmentForLiving(committedText);
+    if (committedSegs.empty()) {
+        return 0;
+    }
+    std::vector<std::pair<std::string, std::string>> pairs;
+    pairs.reserve(committedSegs.size());
+    for (size_t i = 0; i < committedSegs.size(); ++i) {
+        pairs.emplace_back(std::move(committedSegs[i]),
+                           committedSegs.size() == 1
+                               ? std::string(targetPinyin)
+                               : std::string{});
+    }
+    return d_->observeSegmentsInternal(ctx, priorWords, pairs,
+                                       isPredictionPick);
+}
+
+uint64_t PinyinLivingModel::observeCommitSegments(
+    const Context &ctx, std::span<const std::string> priorWords,
+    std::span<const std::pair<std::string, std::string>>
+        committedWordsWithPinyin,
+    bool isPredictionPick) {
+    auto m = d_->getModel();
+    if (!m || ctx.role == 1 || committedWordsWithPinyin.empty()) {
+        return 0;
+    }
+    // Keep pre-segmented lattice words intact unless a single segment is a long
+    // unsegmented OOV string (> 4 Han chars or mixed script).
+    std::vector<std::pair<std::string, std::string>> pairs;
+    pairs.reserve(committedWordsWithPinyin.size() + 2);
+    for (const auto &[w, py] : committedWordsWithPinyin) {
+        if (w.empty()) {
+            continue;
+        }
+        if (m->lookupWord(w) != m->unkId ||
+            (isAllHan(w) && utf8CharCount(w) <= 4)) {
+            pairs.emplace_back(w, py);
+        } else {
+            auto sub = m->segmentForLiving(w);
+            for (size_t i = 0; i < sub.size(); ++i) {
+                pairs.emplace_back(std::move(sub[i]),
+                                   sub.size() == 1 ? py : std::string{});
+            }
+        }
+    }
+    return d_->observeSegmentsInternal(ctx, priorWords, pairs,
+                                       isPredictionPick);
+}
+
+std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
+    const Context &ctx, std::span<const std::string> sentenceWords,
+    std::span<const std::string_view> nativeCandidates, size_t maxResults,
+    bool *outEndLikely) const {
+    std::vector<Prediction> out;
+    auto m = d_->getModel();
+    if (!m || ctx.role == 1 || sentenceWords.empty() || maxResults == 0) {
+        return out;
+    }
+    d_->ensureKV(*m);
+    const auto scopeKey = Impl::normalizeScope(ctx);
+    std::vector<std::string> tokens;
+    tokens.reserve(sentenceWords.size() + 4);
+    for (const auto &sw : sentenceWords) {
+        auto segs = m->segmentForLiving(sw);
+        for (auto &s : segs) {
+            tokens.push_back(std::move(s));
+        }
+    }
+    if (tokens.empty()) {
+        return out;
+    }
+    syncKVCache(*m, d_->kv, d_->scratch, tokens);
+
+    const ScopeState *st = d_->findScope(scopeKey);
+    const ScopeState *sharedFb = nullptr;
+    float fbWeight = 0.0F;
+    auto &sc = d_->scratch;
+    d_->adaptQueryWithFallback(*m, scopeKey, st, d_->kv.lastH.data(),
+                               d_->kv.lastQ.data(), sc.qAdapt.data(), sharedFb,
+                               fbWeight);
+
+    auto effWordBias = [&](int id) -> float {
+        float b = st ? st->l3a.wordBias(id) : 0.0F;
+        if (sharedFb) {
+            b += fbWeight * sharedFb->l3a.wordBias(id);
+        }
+        return b;
+    };
+
+    // Build candidate pool using flat reusable seen/pool vectors (zero alloc!)
+    sc.pool.clear();
+    sc.pool.reserve(kShortlistSize + 192);
+    auto addId = [&](int id) {
+        if (id >= 0 && id < m->unkId && !sc.seen[id]) {
+            sc.seen[id] = 1;
+            sc.pool.push_back(id);
+        }
+    };
+    const int shortN = std::min(kShortlistSize, m->unkId);
+    for (int i = 0; i < shortN; ++i) {
+        addId(i);
+    }
+    for (auto nw : nativeCandidates) {
+        addId(m->lookupWord(nw));
+    }
+    std::unordered_map<int, float> l2Vocab;
+    std::unordered_map<std::string, float> l2Oov;
+    float l2Gate = 0.0F;
+    if (st) {
+        for (const auto &[wid, _] : st->l3a.bUser) {
+            addId(wid);
+        }
+        l2Gate = st->l2.query(d_->kv.lastQ.data(), {}, kL2SimFloorZero,
+                              kL2SimMidZero, kL2MaxLamZero, d_->blockedWords,
+                              l2Vocab, l2Oov);
+        for (const auto &[wid, _] : l2Vocab) {
+            addId(wid);
+        }
+        const size_t nTok = tokens.size();
+        for (int ord = 1; ord <= 3; ++ord) {
+            if (nTok < static_cast<size_t>(ord)) {
+                break;
+            }
+            const auto key = L1State::joinKey(
+                tokens, nTok - static_cast<size_t>(ord),
+                static_cast<size_t>(ord));
+            auto it = st->l1.orders[ord - 1].find(key);
+            if (it != st->l1.orders[ord - 1].end()) {
+                for (const auto &[w, _] : it->second.counts) {
+                    addId(m->lookupWord(w));
+                }
+            }
+        }
+    }
+
+    // INT8 dot product over pool -> flatProbs (zero 4096-node unordered_map!)
+    const float qSc = quantizeVec(sc.qAdapt.data(), m->dEmb, sc.qq.data());
+    sc.logits.resize(sc.pool.size());
+    float peak = -1e30F;
+    for (size_t i = 0; i < sc.pool.size(); ++i) {
+        const int id = sc.pool[i];
+        const float z = m->effEmb.dotRowI8(id, sc.qq.data(), qSc) +
+                        m->outBias[id] + effWordBias(id);
+        sc.logits[i] = z;
+        if (z > peak) {
+            peak = z;
+        }
+    }
+    float sum = 0.0F;
+    for (float &v : sc.logits) {
+        v = std::exp(v - peak);
+        sum += v;
+    }
+    const float invS = 1.0F / sum;
+    for (size_t i = 0; i < sc.pool.size(); ++i) {
+        sc.flatProbs[sc.pool[i]] = sc.logits[i] * invS;
+    }
+    float probScale = 1.0F;
+
+    if (outEndLikely) {
+        *outEndLikely = (sc.seen[0] && sc.flatProbs[0] >= 0.55F);
+    }
+
+    // Fuse L1 hierarchical Dirichlet smoothing + L2 Surprise Vector Cache in O(1)
+    // scaling via `probScale` instead of rescaling 4096 map entries per layer!
+    std::unordered_map<std::string, float> oovProbs;
+    std::unordered_set<std::string> personalTag;
+    if (st) {
+        const size_t nTok = tokens.size();
+        for (int ord = 1; ord <= 3; ++ord) {
+            if (nTok < static_cast<size_t>(ord)) {
+                break;
+            }
+            const auto key = L1State::joinKey(
+                tokens, nTok - static_cast<size_t>(ord),
+                static_cast<size_t>(ord));
+            auto it = st->l1.orders[ord - 1].find(key);
+            if (it == st->l1.orders[ord - 1].end() || it->second.total == 0) {
+                continue;
+            }
+            const auto &b = it->second;
+            const int mh = kL1MinHits[ord - 1];
+            // Sum ONLY eligible followers so filtered-out 1-hit entries never
+            // silently leak probability mass!
+            int eligibleTotal = 0;
+            int eligibleDistinct = 0;
+            for (const auto &[w, cnt] : b.counts) {
+                if (cnt < mh || d_->blockedWords.contains(w)) {
+                    continue;
+                }
+                const int wid = m->lookupWord(w);
+                if (wid > 0 && wid < m->unkId) {
+                    eligibleTotal += cnt;
+                    ++eligibleDistinct;
+                } else {
+                    auto wit = st->l1.wordClauses.find(w);
+                    if (wit != st->l1.wordClauses.end() && wit->second >= 2) {
+                        eligibleTotal += cnt;
+                        ++eligibleDistinct;
+                    }
+                }
+            }
+            if (eligibleTotal == 0) {
+                continue;
+            }
+            const float alpha =
+                kL1Alphas[ord - 1] +
+                kL1Betas[ord - 1] * static_cast<float>(eligibleDistinct);
+            const float denom = static_cast<float>(eligibleTotal) + alpha;
+            const float scale = alpha / denom;
+            probScale *= scale;
+            for (auto &[_, pr] : oovProbs) {
+                pr *= scale;
+            }
+            const float invD = 1.0F / denom;
+            const float invProbScale = 1.0F / std::max(probScale, 1e-6F);
+            for (const auto &[w, cnt] : b.counts) {
+                if (cnt < mh || d_->blockedWords.contains(w)) {
+                    continue;
+                }
+                const int wid = m->lookupWord(w);
+                if (wid > 0 && wid < m->unkId) {
+                    addId(wid);
+                    sc.flatProbs[wid] +=
+                        (static_cast<float>(cnt) * invD) * invProbScale;
+                    personalTag.insert(w);
+                } else {
+                    auto wit = st->l1.wordClauses.find(w);
+                    if (wit != st->l1.wordClauses.end() && wit->second >= 2) {
+                        oovProbs[w] += static_cast<float>(cnt) * invD;
+                        personalTag.insert(w);
+                    }
+                }
+            }
+        }
+        if (l2Gate > 0.0F) {
+            const float keep = 1.0F - l2Gate;
+            probScale *= keep;
+            for (auto &[_, pr] : oovProbs) {
+                pr *= keep;
+            }
+            const float invProbScale = 1.0F / std::max(probScale, 1e-6F);
+            for (const auto &[wid, pr] : l2Vocab) {
+                if (wid > 0 && wid < m->unkId) {
+                    addId(wid);
+                    sc.flatProbs[wid] += (l2Gate * pr) * invProbScale;
+                    personalTag.insert(m->words[wid]);
+                }
+            }
+            for (const auto &[txt, pr] : l2Oov) {
+                oovProbs[txt] += l2Gate * pr;
+                personalTag.insert(txt);
+            }
+        }
+    }
+
+    // Collect top candidates with strict anti-echo repeat gating (last 5 tokens)
+    std::unordered_set<std::string_view> recent5;
+    const size_t rStart = tokens.size() > 5 ? tokens.size() - 5 : 0;
+    for (size_t i = rStart; i < tokens.size(); ++i) {
+        recent5.insert(tokens[i]);
+    }
+
+    std::vector<Prediction> ranked;
+    ranked.reserve(64);
+    std::vector<std::pair<float, int>> topVocab;
+    topVocab.reserve(sc.pool.size());
+    const float minScaled = 1e-4F / std::max(probScale, 1e-6F);
+    for (int wid : sc.pool) {
+        const float rawPr = sc.flatProbs[wid];
+        // Clean reusable scratch slots immediately in the same pass!
+        sc.flatProbs[wid] = 0.0F;
+        sc.seen[wid] = 0;
+        if (wid <= 0 || wid >= m->unkId || rawPr < minScaled) {
+            continue;
+        }
+        topVocab.emplace_back(rawPr * probScale, wid);
+    }
+    const size_t takeV = std::min<size_t>(32, topVocab.size());
+    if (takeV > 0) {
+        std::partial_sort(topVocab.begin(), topVocab.begin() + takeV,
+                          topVocab.end(), [](const auto &a, const auto &b) {
+                              return a.first > b.first;
+                          });
+        for (size_t i = 0; i < takeV; ++i) {
+            const int wid = topVocab[i].second;
+            const auto &w = m->words[wid];
+            if (d_->blockedWords.contains(w)) {
+                continue;
+            }
+            // Tighten isPersonal: avoid tagging top-128 generic stopwords solely
+            // from mild L3a wordBias; require explicit L1/L2 match or wid > 128.
+            const bool isPers =
+                personalTag.contains(w) ||
+                (st && wid > 128 && st->l3a.wordBias(wid) > 0.15F);
+            ranked.push_back(
+                {w, m->pinyins[wid], topVocab[i].first, isPers, false});
+        }
+    }
+    for (const auto &[txt, pr] : oovProbs) {
+        if (pr >= 0.015F && !d_->blockedWords.contains(txt)) {
+            std::string py;
+            if (st) {
+                auto pit = st->l1.phrasePinyin.find(txt);
+                if (pit != st->l1.phrasePinyin.end()) {
+                    py = pit->second;
+                }
+            }
+            ranked.push_back({txt, std::move(py), pr, true, true});
+        }
+    }
+
+    std::sort(ranked.begin(), ranked.end(),
+              [](const Prediction &a, const Prediction &b) {
+                  return a.prob > b.prob;
+              });
+
+    out.reserve(maxResults);
+    for (auto &cand : ranked) {
+        if (recent5.contains(cand.word)) {
+            const float thr = utf8CharCount(cand.word) >= 2 ? kRepeatFloorMulti
+                                                            : kRepeatFloorSingle;
+            if (cand.prob < thr) {
+                continue;
+            }
+        }
+        out.push_back(std::move(cand));
+        if (out.size() == maxResults) {
+            break;
+        }
+    }
+    return out;
+}
+
+std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::completePrefix(
+    const Context &ctx, std::span<const std::string> sentenceWords,
+    std::string_view rawPinyin, size_t maxResults) const {
+    std::vector<Prediction> out;
+    auto m = d_->getModel();
+    if (!m || ctx.role == 1 || sentenceWords.empty() || maxResults == 0 ||
+        rawPinyin.empty() || rawPinyin.size() > 3 ||
+        !isLowerAsciiLetters(rawPinyin)) {
+        return out;
+    }
+    d_->ensureKV(*m);
+    const auto scopeKey = Impl::normalizeScope(ctx);
+    std::vector<std::string> tokens;
+    tokens.reserve(sentenceWords.size() + 4);
+    for (const auto &sw : sentenceWords) {
+        auto segs = m->segmentForLiving(sw);
+        for (auto &s : segs) {
+            tokens.push_back(std::move(s));
+        }
+    }
+    if (tokens.empty()) {
+        return out;
+    }
+    // Reuses cached KV-Cache when sentenceWords unchanged (zero Transformer cost!)
+    syncKVCache(*m, d_->kv, d_->scratch, tokens);
+
+    const ScopeState *st = d_->findScope(scopeKey);
+    const ScopeState *sharedFb = nullptr;
+    float fbWeight = 0.0F;
+    auto &sc = d_->scratch;
+    d_->adaptQueryWithFallback(*m, scopeKey, st, d_->kv.lastH.data(),
+                               d_->kv.lastQ.data(), sc.qAdapt.data(), sharedFb,
+                               fbWeight);
+
+    auto effWordBias = [&](int id) -> float {
+        float b = st ? st->l3a.wordBias(id) : 0.0F;
+        if (sharedFb) {
+            b += fbWeight * sharedFb->l3a.wordBias(id);
+        }
+        return b;
+    };
+
+    // Gather both prefix-matched AND (for 2..3 keys) Jianpin-matched candidates!
+    sc.pool.clear();
+    if (auto prefIt = m->prefixIndex.find(rawPinyin);
+        prefIt != m->prefixIndex.end()) {
+        for (int id : prefIt->second) {
+            if (id > 0 && id < m->unkId && !sc.seen[id]) {
+                sc.seen[id] = 1;
+                sc.pool.push_back(id);
+            }
+        }
+    }
+    if (rawPinyin.size() >= 2) {
+        if (auto jpIt = m->jianpinIndex.find(rawPinyin);
+            jpIt != m->jianpinIndex.end()) {
+            for (int id : jpIt->second) {
+                if (id > 0 && id < m->unkId && !sc.seen[id]) {
+                    sc.seen[id] = 1;
+                    sc.pool.push_back(id);
+                }
+            }
+        }
+    }
+
+    float probScale = 1.0F;
+    if (!sc.pool.empty()) {
+        const float qSc = quantizeVec(sc.qAdapt.data(), m->dEmb, sc.qq.data());
+        sc.logits.resize(sc.pool.size());
+        float peak = -1e30F;
+        for (size_t i = 0; i < sc.pool.size(); ++i) {
+            const int id = sc.pool[i];
+            const float z = m->effEmb.dotRowI8(id, sc.qq.data(), qSc) +
+                            m->outBias[id] + effWordBias(id);
+            sc.logits[i] = z;
+            if (z > peak) {
+                peak = z;
+            }
+        }
+        float sum = 0.0F;
+        for (float &v : sc.logits) {
+            v = std::exp(v - peak);
+            sum += v;
+        }
+        const float invS = 1.0F / sum;
+        for (size_t i = 0; i < sc.pool.size(); ++i) {
+            sc.flatProbs[sc.pool[i]] = sc.logits[i] * invS;
+        }
+    }
+
+    std::unordered_map<std::string, float> oovProbs;
+    std::unordered_set<std::string> personalTag;
+    const bool allowJp = (rawPinyin.size() >= 2);
+    if (st) {
+        const size_t nTok = tokens.size();
+        for (int ord = 1; ord <= 3; ++ord) {
+            if (nTok < static_cast<size_t>(ord)) {
+                break;
+            }
+            const auto key = L1State::joinKey(
+                tokens, nTok - static_cast<size_t>(ord),
+                static_cast<size_t>(ord));
+            auto it = st->l1.orders[ord - 1].find(key);
+            if (it == st->l1.orders[ord - 1].end() || it->second.total == 0) {
+                continue;
+            }
+            std::vector<std::tuple<std::string, int, int>> matching;
+            int subTotal = 0;
+            for (const auto &[w, cnt] : it->second.counts) {
+                if (d_->blockedWords.contains(w)) {
+                    continue;
+                }
+                const int wid = m->lookupWord(w);
+                if (wid > 0 && wid < m->unkId) {
+                    if (sc.seen[wid]) {
+                        matching.emplace_back(w, wid, cnt);
+                        subTotal += cnt;
+                    }
+                } else {
+                    auto pit = st->l1.phrasePinyin.find(w);
+                    if (pit != st->l1.phrasePinyin.end()) {
+                        const bool fullHit =
+                            stripPinyin(pit->second).starts_with(rawPinyin);
+                        const bool jpHit =
+                            !fullHit && allowJp &&
+                            extractPinyinInitials(pit->second)
+                                .starts_with(rawPinyin);
+                        if (fullHit || jpHit) {
+                            matching.emplace_back(w, -1, cnt);
+                            subTotal += cnt;
+                        }
+                    }
+                }
+            }
+            if (matching.empty()) {
+                continue;
+            }
+            const float alpha =
+                kL1Alphas[ord - 1] * 0.5F +
+                kL1Betas[ord - 1] * static_cast<float>(matching.size());
+            const float denom = static_cast<float>(subTotal) + alpha;
+            const float scale = alpha / denom;
+            probScale *= scale;
+            for (auto &[_, pr] : oovProbs) {
+                pr *= scale;
+            }
+            const float invD = 1.0F / denom;
+            const float invProbScale = 1.0F / std::max(probScale, 1e-6F);
+            for (const auto &[w, wid, cnt] : matching) {
+                if (wid > 0) {
+                    sc.flatProbs[wid] +=
+                        (static_cast<float>(cnt) * invD) * invProbScale;
+                } else {
+                    oovProbs[w] += static_cast<float>(cnt) * invD;
+                }
+                personalTag.insert(w);
+            }
+        }
+        std::unordered_map<int, float> l2V;
+        std::unordered_map<std::string, float> l2O;
+        const float l2Gate = st->l2.query(
+            d_->kv.lastQ.data(), rawPinyin, kL2SimFloorPy, kL2SimMidPy,
+            kL2MaxLamPy, d_->blockedWords, l2V, l2O);
+        if (l2Gate > 0.0F) {
+            const float keep = 1.0F - l2Gate;
+            probScale *= keep;
+            for (auto &[_, pr] : oovProbs) {
+                pr *= keep;
+            }
+            const float invProbScale = 1.0F / std::max(probScale, 1e-6F);
+            for (const auto &[wid, pr] : l2V) {
+                if (wid > 0 && wid < m->unkId && sc.seen[wid]) {
+                    sc.flatProbs[wid] += (l2Gate * pr) * invProbScale;
+                    personalTag.insert(m->words[wid]);
+                }
+            }
+            for (const auto &[txt, pr] : l2O) {
+                oovProbs[txt] += l2Gate * pr;
+                personalTag.insert(txt);
+            }
+        }
+    }
+
+    std::vector<Prediction> ranked;
+    for (int wid : sc.pool) {
+        const float pr = sc.flatProbs[wid] * probScale;
+        sc.flatProbs[wid] = 0.0F;
+        sc.seen[wid] = 0;
+        // Only surface multi-character completions that actually save keystrokes!
+        if (pr < 0.14F || m->wordCharLens[wid] < 2 ||
+            m->strippedPyLens[wid] <= rawPinyin.size() + 1) {
+            continue;
+        }
+        const auto &w = m->words[wid];
+        if (d_->blockedWords.contains(w)) {
+            continue;
+        }
+        const bool isPers =
+            personalTag.contains(w) ||
+            (st && wid > 128 && st->l3a.wordBias(wid) > 0.15F);
+        ranked.push_back({w, m->pinyins[wid], pr, isPers, false});
+    }
+    for (const auto &[txt, pr] : oovProbs) {
+        if (pr < 0.05F || d_->blockedWords.contains(txt)) {
+            continue;
+        }
+        std::string py;
+        if (st) {
+            auto pit = st->l1.phrasePinyin.find(txt);
+            if (pit != st->l1.phrasePinyin.end()) {
+                py = pit->second;
+            }
+        }
+        ranked.push_back({txt, std::move(py), pr, true, true});
+    }
+    std::sort(ranked.begin(), ranked.end(),
+              [](const Prediction &a, const Prediction &b) {
+                  return a.prob > b.prob;
+              });
+    if (ranked.size() > maxResults) {
+        ranked.resize(maxResults);
+    }
+    return ranked;
+}
+
+void PinyinLivingModel::scoreCandidatesBatch(
+    const Context &ctx, std::span<const std::string> sentenceWords,
+    std::span<const std::string_view> candidates,
+    std::span<float> outLogLifts) const {
+    const size_t n = std::min(candidates.size(), outLogLifts.size());
+    if (n == 0 || ctx.role == 1 || sentenceWords.empty()) {
+        return;
+    }
+    auto m = d_->getModel();
+    if (!m) {
+        return;
+    }
+    d_->ensureKV(*m);
+    const auto scopeKey = Impl::normalizeScope(ctx);
+    std::vector<std::string> tokens;
+    tokens.reserve(sentenceWords.size() + 4);
+    for (const auto &sw : sentenceWords) {
+        auto segs = m->segmentForLiving(sw);
+        for (auto &s : segs) {
+            tokens.push_back(std::move(s));
+        }
+    }
+    if (tokens.empty()) {
+        return;
+    }
+    // Reuses cached KV-Cache when sentenceWords unchanged (zero Transformer work!)
+    syncKVCache(*m, d_->kv, d_->scratch, tokens);
+
+    const ScopeState *st = d_->findScope(scopeKey);
+    const ScopeState *sharedFb = nullptr;
+    float fbWeight = 0.0F;
+    auto &sc = d_->scratch;
+    d_->adaptQueryWithFallback(*m, scopeKey, st, d_->kv.lastH.data(),
+                               d_->kv.lastQ.data(), sc.qAdapt.data(), sharedFb,
+                               fbWeight);
+    const float qSc = quantizeVec(sc.qAdapt.data(), m->dEmb, sc.qq.data());
+
+    std::vector<float> zVals(n, -1e30F);
+    std::vector<float> validZs;
+    validZs.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto w = candidates[i];
+        if (w.empty() || d_->blockedWords.contains(w)) {
+            continue;
+        }
+        const int wid = m->lookupWord(w);
+        if (wid > 0 && wid < m->unkId) {
+            float z = m->effEmb.dotRowI8(wid, sc.qq.data(), qSc) +
+                      m->outBias[wid];
+            if (st) {
+                z += st->l3a.wordBias(wid);
+            }
+            if (sharedFb) {
+                z += fbWeight * sharedFb->l3a.wordBias(wid);
+            }
+            zVals[i] = z;
+            validZs.push_back(z);
+        }
+    }
+
+    // Calibrated neural homophone lift: compute relative log-odds advantage
+    // over the top competing candidates' baseline so context-consistent
+    // homophones (e.g. "作业还没 -> 写") win cleanly without inflating noise.
+    if (validZs.size() >= 2) {
+        const size_t baseK = std::min<size_t>(validZs.size(), 8);
+        std::partial_sort(validZs.begin(), validZs.begin() + baseK,
+                          validZs.end(), std::greater<float>());
+        float sumBase = 0.0F;
+        for (size_t k = 0; k < baseK; ++k) {
+            sumBase += validZs[k];
+        }
+        const float meanBase = sumBase / static_cast<float>(baseK);
+        // Convert natural-log advantage to bounded log10-scale composing lift.
+        constexpr float kNatToLog10 = 0.4342945F;
+        for (size_t i = 0; i < n; ++i) {
+            if (zVals[i] > meanBase + 0.35F) {
+                const float lift = std::clamp(
+                    (zVals[i] - meanBase - 0.35F) * kNatToLog10 * 0.45F, 0.0F,
+                    0.85F);
+                outLogLifts[i] = std::max(outLogLifts[i], lift);
+            }
+        }
+    }
+
+    // Add L1 exact 1..3-gram personal continuation bonus for composing candidates
+    if (st) {
+        const size_t nTok = tokens.size();
+        for (int ord = 1; ord <= 3; ++ord) {
+            if (nTok < static_cast<size_t>(ord)) {
+                break;
+            }
+            const auto key = L1State::joinKey(
+                tokens, nTok - static_cast<size_t>(ord),
+                static_cast<size_t>(ord));
+            auto it = st->l1.orders[ord - 1].find(key);
+            if (it == st->l1.orders[ord - 1].end() || it->second.total == 0) {
+                continue;
+            }
+            const int mh = kL1MinHits[ord - 1];
+            const float denom =
+                static_cast<float>(it->second.total) + kL1Alphas[ord - 1];
+            for (size_t i = 0; i < n; ++i) {
+                if (candidates[i].empty() ||
+                    d_->blockedWords.contains(candidates[i])) {
+                    continue;
+                }
+                auto cit = it->second.counts.find(std::string(candidates[i]));
+                if (cit != it->second.counts.end() && cit->second >= mh) {
+                    const float p = static_cast<float>(cit->second) / denom;
+                    const float l1Lift = std::clamp(
+                        (0.28F + 0.14F * static_cast<float>(ord - 1)) *
+                            std::log1p(p * 12.0F),
+                        0.0F, 0.75F);
+                    outLogLifts[i] =
+                        std::min(1.30F, outLogLifts[i] + l1Lift);
+                }
+            }
+        }
+    }
+}
+
+bool PinyinLivingModel::undoLastCommit(const Context &ctx) {
+    return undoCommit(ctx, 0);
+}
+
+bool PinyinLivingModel::undoCommit(const Context &ctx,
+                                   uint64_t expectedCommitId) {
+    if (expectedCommitId != 0 &&
+        d_->lastCommitId != static_cast<int64_t>(expectedCommitId)) {
+        return false;
+    }
+    const auto scopeKey = Impl::normalizeScope(ctx);
+    auto it = d_->scopes.find(scopeKey);
+    if (it == d_->scopes.end()) {
+        return false;
+    }
+    const int64_t targetCid =
+        expectedCommitId != 0 ? static_cast<int64_t>(expectedCommitId)
+                              : d_->lastCommitId;
+    bool changed = false;
+    changed |= it->second.l1.undoLast(targetCid);
+    if (targetCid > 0) {
+        it->second.l2.undoCommit(targetCid);
+        if (d_->lastCommitId == targetCid) {
+            d_->lastCommitId = 0;
+        }
+        changed = true;
+    }
+    changed |= it->second.l3a.undoLast(targetCid);
+    d_->kv.reset();
+    return changed;
+}
+
+void PinyinLivingModel::forgetWord(std::string_view word) {
+    if (word.empty()) {
+        return;
+    }
+    d_->blockedWords.emplace(word);
+    int wid = -1;
+    if (auto m = d_->getModel()) {
+        const int id = m->lookupWord(word);
+        if (id > 0 && id < m->unkId) {
+            wid = id;
+        }
+    }
+    for (auto &[_, st] : d_->scopes) {
+        st.l1.forget(word);
+        st.l2.forget(word);
+        if (wid > 0) {
+            st.l3a.forgetWordId(wid);
+        }
+    }
+}
+
+void PinyinLivingModel::clearApp(std::string_view app) {
+    std::erase_if(d_->scopes,
+                  [&](const auto &kv) { return kv.first.app == app; });
+    d_->kv.reset();
+}
+
+void PinyinLivingModel::mergeApp(std::string_view fromApp,
+                                 std::string_view toApp) {
+    if (fromApp.empty() || toApp.empty() || fromApp == toApp) {
+        return;
+    }
+    std::vector<ScopeKey> keysToMove;
+    for (const auto &[k, _] : d_->scopes) {
+        if (k.app == fromApp) {
+            keysToMove.push_back(k);
+        }
+    }
+    for (const auto &srcKey : keysToMove) {
+        const ScopeKey dstKey{std::string(toApp), srcKey.role};
+        if (!d_->scopes.contains(dstKey)) {
+            d_->scopes[dstKey] = std::move(d_->scopes[srcKey]);
+        } else {
+            auto &src = d_->scopes[srcKey];
+            auto &dst = d_->scopes[dstKey];
+            dst.lastTouch = std::max(dst.lastTouch, src.lastTouch);
+            // 1) Merge L1 (with cap enforcement)
+            for (int oi = 0; oi < 3; ++oi) {
+                for (const auto &[ctxStr, bucket] : src.l1.orders[oi]) {
+                    auto &map = dst.l1.orders[oi];
+                    if (map.size() >= kMaxL1Contexts && !map.contains(ctxStr)) {
+                        dst.l1.evictWeakestContext(map);
+                    }
+                    auto &db = map[ctxStr];
+                    for (const auto &[w, cnt] : bucket.counts) {
+                        if (db.counts.size() >= kMaxL1Followers &&
+                            !db.counts.contains(w)) {
+                            continue;
+                        }
+                        db.counts[w] += cnt;
+                        db.total += cnt;
+                    }
+                    if (db.total >= 256) {
+                        L1State::halveBucket(db);
+                    }
+                }
+            }
+            for (const auto &[w, c] : src.l1.wordClauses) {
+                dst.l1.wordClauses[w] += c;
+            }
+            dst.l1.enforceWordClauseCap();
+            for (const auto &[w, py] : src.l1.phrasePinyin) {
+                if (!dst.l1.phrasePinyin.contains(w)) {
+                    dst.l1.enforcePhrasePinyinCap();
+                    dst.l1.phrasePinyin[w] = py;
+                }
+            }
+            // 2) Merge L2 active episodes (chronological order) if dims match
+            if (src.l2.dim == dst.l2.dim && src.l2.size > 0) {
+                const int startIdx =
+                    (src.l2.size == kL2Cap) ? src.l2.ptr : 0;
+                for (int k = 0; k < src.l2.size; ++k) {
+                    const int i = (startIdx + k) % src.l2.size;
+                    if (!src.l2.active[i] || src.l2.text[i].empty()) {
+                        continue;
+                    }
+                    const int dIdx = dst.l2.ptr;
+                    if (dst.l2.active[dIdx] && !dst.l2.text[dIdx].empty()) {
+                        auto pit = dst.l2.phraseCounts.find(dst.l2.text[dIdx]);
+                        if (pit != dst.l2.phraseCounts.end() &&
+                            --pit->second <= 0) {
+                            dst.l2.phraseCounts.erase(pit);
+                        }
+                    }
+                    std::copy_n(
+                        src.l2.keys.data() + static_cast<size_t>(i) * src.l2.dim,
+                        src.l2.dim,
+                        dst.l2.keys.data() +
+                            static_cast<size_t>(dIdx) * dst.l2.dim);
+                    dst.l2.targetId[dIdx] = src.l2.targetId[i];
+                    dst.l2.active[dIdx] = 1;
+                    dst.l2.commitId[dIdx] = -1;
+                    dst.l2.ts[dIdx] = ++dst.l2.step;
+                    dst.l2.text[dIdx] = src.l2.text[i];
+                    dst.l2.pinyin[dIdx] = src.l2.pinyin[i];
+                    if (dst.l2.initials.size() == dst.l2.text.size() &&
+                        i < static_cast<int>(src.l2.initials.size())) {
+                        dst.l2.initials[dIdx] = src.l2.initials[i];
+                    }
+                    dst.l2.phraseCounts[dst.l2.text[dIdx]]++;
+                    dst.l2.ptr = (dst.l2.ptr + 1) % kL2Cap;
+                    if (dst.l2.size < kL2Cap) {
+                        ++dst.l2.size;
+                    }
+                }
+            }
+            // 3) Merge L3a weights (token-weighted blend) if dims match
+            if (src.l3a.dModel == dst.l3a.dModel &&
+                src.l3a.dEmb == dst.l3a.dEmb && src.l3a.seenTokens > 0) {
+                const int totalTok = dst.l3a.seenTokens + src.l3a.seenTokens;
+                const float wSrc = static_cast<float>(src.l3a.seenTokens) /
+                                   static_cast<float>(std::max(1, totalTok));
+                const float wDst = 1.0F - wSrc;
+                for (size_t i = 0; i < dst.l3a.A.size(); ++i) {
+                    dst.l3a.A[i] = dst.l3a.A[i] * wDst + src.l3a.A[i] * wSrc;
+                }
+                for (size_t i = 0; i < dst.l3a.B.size(); ++i) {
+                    dst.l3a.B[i] = dst.l3a.B[i] * wDst + src.l3a.B[i] * wSrc;
+                }
+                for (size_t i = 0; i < dst.l3a.dU.size(); ++i) {
+                    dst.l3a.dU[i] = dst.l3a.dU[i] * wDst + src.l3a.dU[i] * wSrc;
+                }
+                dst.l3a.seenTokens = totalTok;
+                dst.l3a.updates += src.l3a.updates;
+                for (const auto &[wid, val] : src.l3a.bUser) {
+                    if (dst.l3a.bUser.size() >= kMaxL3aBUser &&
+                        !dst.l3a.bUser.contains(wid)) {
+                        dst.l3a.evictWeakestBUser();
+                    }
+                    dst.l3a.bUser[wid] =
+                        std::clamp(dst.l3a.bUser[wid] + val, -2.5F, 2.5F);
+                }
+                for (const auto &[wid, cnt] : src.l3a.wordHits) {
+                    dst.l3a.wordHits[wid] += cnt;
+                }
+                dst.l3a.undoSnap.valid = false;
+            }
+        }
+        d_->scopes.erase(srcKey);
+    }
+    d_->kv.reset();
+}
+
+void PinyinLivingModel::clearUserState() {
+    d_->scopes.clear();
+    d_->blockedWords.clear();
+    d_->kv.reset();
+    d_->lastCommitId = 0;
+}
+
+bool PinyinLivingModel::saveUserState(std::ostream &out) const {
+    if (!writePod(out, kUserMagic) || !writePod(out, kUserVersion)) {
+        return false;
+    }
+    ModelFingerprint fp = d_->loadedFp;
+    if (auto m = d_->getModel()) {
+        fp = m->fp;
+    }
+    if (!writePod(out, fp.V) || !writePod(out, fp.C) ||
+        !writePod(out, fp.dEmb) || !writePod(out, fp.dModel) ||
+        !writePod(out, fp.vocabHash)) {
+        return false;
+    }
+    const uint32_t nBlocked = static_cast<uint32_t>(d_->blockedWords.size());
+    if (!writePod(out, nBlocked)) {
+        return false;
+    }
+    for (const auto &w : d_->blockedWords) {
+        if (!writeStr(out, w)) {
+            return false;
+        }
+    }
+    const uint32_t nScopes = static_cast<uint32_t>(d_->scopes.size());
+    if (!writePod(out, nScopes)) {
+        return false;
+    }
+    for (const auto &[key, st] : d_->scopes) {
+        if (!writeStr(out, key.app) || !writePod(out, key.role) ||
+            !writePod(out, st.lastTouch)) {
+            return false;
+        }
+        // L1: save entries meeting each order's minimum hit threshold
+        // (order-1/2 >= 2, order-3 >= 1 so trigrams survive persistence!).
+        for (int oi = 0; oi < 3; ++oi) {
+            const int minSave = kL1MinHits[oi];
+            std::vector<
+                std::pair<std::string, std::vector<std::pair<std::string, int>>>>
+                rows;
+            for (const auto &[ctxStr, b] : st.l1.orders[oi]) {
+                std::vector<std::pair<std::string, int>> items;
+                for (const auto &[w, c] : b.counts) {
+                    if (c >= minSave) {
+                        items.emplace_back(w, c);
+                    }
+                }
+                if (!items.empty()) {
+                    rows.emplace_back(ctxStr, std::move(items));
+                }
+            }
+            const uint32_t nr = static_cast<uint32_t>(rows.size());
+            if (!writePod(out, nr)) {
+                return false;
+            }
+            for (const auto &[ctxStr, items] : rows) {
+                const uint16_t ni = static_cast<uint16_t>(items.size());
+                if (!writeStr(out, ctxStr) || !writePod(out, ni)) {
+                    return false;
+                }
+                for (const auto &[w, c] : items) {
+                    if (!writeStr(out, w) || !writePod(out, c)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        const uint32_t nWc = static_cast<uint32_t>(st.l1.wordClauses.size());
+        if (!writePod(out, nWc)) {
+            return false;
+        }
+        for (const auto &[w, c] : st.l1.wordClauses) {
+            if (!writeStr(out, w) || !writePod(out, c)) {
+                return false;
+            }
+        }
+        const uint32_t nPy = static_cast<uint32_t>(st.l1.phrasePinyin.size());
+        if (!writePod(out, nPy)) {
+            return false;
+        }
+        for (const auto &[w, py] : st.l1.phrasePinyin) {
+            if (!writeStr(out, w) || !writeStr(out, py)) {
+                return false;
+            }
+        }
+
+        // L2: save active episodic INT8 entries in chronological order
+        // (oldest -> newest) so the ring buffer evicts oldest first after load!
+        const uint32_t nActive = static_cast<uint32_t>(st.l2.activeCount());
+        if (!writePod(out, st.l2.dim) || !writePod(out, st.l2.step) ||
+            !writePod(out, nActive)) {
+            return false;
+        }
+        const int startIdx = (st.l2.size == kL2Cap) ? st.l2.ptr : 0;
+        for (int k = 0; k < st.l2.size; ++k) {
+            const int i = (startIdx + k) % st.l2.size;
+            if (!st.l2.active[i]) {
+                continue;
+            }
+            const int8_t *row =
+                st.l2.keys.data() + static_cast<size_t>(i) * st.l2.dim;
+            const std::string emptyInit;
+            const std::string &initStr =
+                (i < static_cast<int>(st.l2.initials.size()))
+                    ? st.l2.initials[i]
+                    : emptyInit;
+            if (!out.write(reinterpret_cast<const char *>(row), st.l2.dim) ||
+                !writePod(out, st.l2.targetId[i]) ||
+                !writePod(out, st.l2.ts[i]) || !writeStr(out, st.l2.text[i]) ||
+                !writeStr(out, st.l2.pinyin[i]) || !writeStr(out, initStr)) {
+                return false;
+            }
+        }
+
+        // L3a: save seenTokens, updates, dense A/B/dU, sparse bUser & wordHits
+        if (!writePod(out, st.l3a.dModel) || !writePod(out, st.l3a.dEmb) ||
+            !writePod(out, st.l3a.seenTokens) || !writePod(out, st.l3a.updates)) {
+            return false;
+        }
+        if (!out.write(reinterpret_cast<const char *>(st.l3a.A.data()),
+                       static_cast<std::streamsize>(st.l3a.A.size() *
+                                                    sizeof(float))) ||
+            !out.write(reinterpret_cast<const char *>(st.l3a.B.data()),
+                       static_cast<std::streamsize>(st.l3a.B.size() *
+                                                    sizeof(float))) ||
+            !out.write(reinterpret_cast<const char *>(st.l3a.dU.data()),
+                       static_cast<std::streamsize>(st.l3a.dU.size() *
+                                                    sizeof(float)))) {
+            return false;
+        }
+        const uint32_t nB = static_cast<uint32_t>(st.l3a.bUser.size());
+        if (!writePod(out, nB)) {
+            return false;
+        }
+        for (const auto &[wid, val] : st.l3a.bUser) {
+            if (!writePod(out, wid) || !writePod(out, val)) {
+                return false;
+            }
+        }
+        const uint32_t nH = static_cast<uint32_t>(st.l3a.wordHits.size());
+        if (!writePod(out, nH)) {
+            return false;
+        }
+        for (const auto &[wid, cnt] : st.l3a.wordHits) {
+            if (!writePod(out, wid) || !writePod(out, cnt)) {
+                return false;
+            }
+        }
+    }
+    return static_cast<bool>(out.flush());
+}
+
+bool PinyinLivingModel::loadUserState(std::istream &in) {
+    uint32_t magic = 0;
+    uint32_t ver = 0;
+    if (!readPod(in, magic) || magic != kUserMagic || !readPod(in, ver) ||
+        (ver != kUserVersionV1 && ver != kUserVersion)) {
+        return false;
+    }
+    ModelFingerprint fp{};
+    if (ver >= kUserVersion) {
+        if (!readPod(in, fp.V) || !readPod(in, fp.C) || !readPod(in, fp.dEmb) ||
+            !readPod(in, fp.dModel) || !readPod(in, fp.vocabHash)) {
+            return false;
+        }
+    }
+    std::unordered_set<std::string, TransparentStrHash, TransparentStrEq>
+        blocked;
+    uint32_t nBlocked = 0;
+    if (!readPod(in, nBlocked) || nBlocked > 16384) {
+        return false;
+    }
+    for (uint32_t i = 0; i < nBlocked; ++i) {
+        std::string w;
+        if (!readStr(in, w)) {
+            return false;
+        }
+        blocked.insert(std::move(w));
+    }
+
+    uint32_t nScopes = 0;
+    if (!readPod(in, nScopes) || nScopes > kMaxScopes * 2) {
+        return false;
+    }
+    std::unordered_map<ScopeKey, ScopeState, ScopeKeyHash> loaded;
+    for (uint32_t s = 0; s < nScopes; ++s) {
+        ScopeKey key;
+        ScopeState st;
+        if (!readStr(in, key.app) || !readPod(in, key.role) ||
+            !readPod(in, st.lastTouch)) {
+            return false;
+        }
+        for (int oi = 0; oi < 3; ++oi) {
+            uint32_t nr = 0;
+            if (!readPod(in, nr) || nr > 8192) {
+                return false;
+            }
+            for (uint32_t r = 0; r < nr; ++r) {
+                std::string ctxStr;
+                uint16_t ni = 0;
+                if (!readStr(in, ctxStr) || !readPod(in, ni) || ni > 64) {
+                    return false;
+                }
+                auto &b = st.l1.orders[oi][ctxStr];
+                for (uint16_t k = 0; k < ni; ++k) {
+                    std::string w;
+                    int c = 0;
+                    if (!readStr(in, w) || !readPod(in, c) || c <= 0) {
+                        return false;
+                    }
+                    b.counts[w] = c;
+                    b.total += c;
+                }
+            }
+        }
+        uint32_t nWc = 0;
+        if (!readPod(in, nWc) || nWc > 65536) {
+            return false;
+        }
+        for (uint32_t i = 0; i < nWc; ++i) {
+            std::string w;
+            int c = 0;
+            if (!readStr(in, w) || !readPod(in, c)) {
+                return false;
+            }
+            st.l1.wordClauses[std::move(w)] = c;
+        }
+        st.l1.enforceWordClauseCap();
+        uint32_t nPy = 0;
+        if (!readPod(in, nPy) || nPy > 65536) {
+            return false;
+        }
+        for (uint32_t i = 0; i < nPy; ++i) {
+            std::string w, py;
+            if (!readStr(in, w) || !readStr(in, py)) {
+                return false;
+            }
+            st.l1.phrasePinyin[std::move(w)] = std::move(py);
+        }
+        st.l1.enforcePhrasePinyinCap();
+
+        int dim = 0;
+        int step = 0;
+        uint32_t nActive = 0;
+        if (!readPod(in, dim) || dim <= 0 || dim > 512 || !readPod(in, step) ||
+            !readPod(in, nActive) || nActive > static_cast<uint32_t>(kL2Cap)) {
+            return false;
+        }
+        st.l2.init(dim);
+        st.l2.step = step;
+        for (uint32_t i = 0; i < nActive; ++i) {
+            int8_t *dst = st.l2.keys.data() + static_cast<size_t>(i) * dim;
+            if (!in.read(reinterpret_cast<char *>(dst), dim) ||
+                !readPod(in, st.l2.targetId[i]) || !readPod(in, st.l2.ts[i]) ||
+                !readStr(in, st.l2.text[i]) || !readStr(in, st.l2.pinyin[i])) {
+                return false;
+            }
+            if (ver >= kUserVersion) {
+                if (!readStr(in, st.l2.initials[i])) {
+                    return false;
+                }
+            }
+            st.l2.active[i] = 1;
+            st.l2.phraseCounts[st.l2.text[i]]++;
+        }
+        st.l2.size = static_cast<int>(nActive);
+        st.l2.ptr = static_cast<int>(nActive) % kL2Cap;
+
+        int dm = 0;
+        int de = 0;
+        if (!readPod(in, dm) || !readPod(in, de) || dm <= 0 || dm > 1024 ||
+            de <= 0 || de > 512) {
+            return false;
+        }
+        st.l3a.init(dm, de);
+        if (!readPod(in, st.l3a.seenTokens) || !readPod(in, st.l3a.updates)) {
+            return false;
+        }
+        if (!in.read(reinterpret_cast<char *>(st.l3a.A.data()),
+                     static_cast<std::streamsize>(st.l3a.A.size() *
+                                                  sizeof(float))) ||
+            !in.read(reinterpret_cast<char *>(st.l3a.B.data()),
+                     static_cast<std::streamsize>(st.l3a.B.size() *
+                                                  sizeof(float))) ||
+            !in.read(reinterpret_cast<char *>(st.l3a.dU.data()),
+                     static_cast<std::streamsize>(st.l3a.dU.size() *
+                                                  sizeof(float)))) {
+            return false;
+        }
+        uint32_t nB = 0;
+        if (!readPod(in, nB) || nB > 16384) {
+            return false;
+        }
+        for (uint32_t i = 0; i < nB; ++i) {
+            int wid = 0;
+            float val = 0.0F;
+            if (!readPod(in, wid) || !readPod(in, val)) {
+                return false;
+            }
+            st.l3a.bUser[wid] = val;
+        }
+        uint32_t nH = 0;
+        if (!readPod(in, nH) || nH > 32768) {
+            return false;
+        }
+        for (uint32_t i = 0; i < nH; ++i) {
+            int wid = 0;
+            int cnt = 0;
+            if (!readPod(in, wid) || !readPod(in, cnt)) {
+                return false;
+            }
+            st.l3a.wordHits[wid] = cnt;
+        }
+        loaded.emplace(std::move(key), std::move(st));
+    }
+
+    d_->blockedWords = std::move(blocked);
+    d_->scopes = std::move(loaded);
+    d_->loadedFp = fp;
+    d_->reconciledWithModel = false;
+    if (d_->ready.load(std::memory_order_acquire) && d_->model) {
+        d_->reconcileWithModel(*d_->model);
+    }
+    d_->kv.reset();
+    return true;
+}
+
+PinyinLivingModel::Stats PinyinLivingModel::stats() const {
+    Stats s;
+    s.ready = d_->ready.load(std::memory_order_acquire);
+    s.loading = d_->loading.load(std::memory_order_acquire);
+    s.scopes = d_->scopes.size();
+    for (const auto &[_, st] : d_->scopes) {
+        s.episodes += st.l2.activeCount();
+        s.updates += static_cast<size_t>(std::max(0, st.l3a.updates));
+        s.bytes += st.l1.approxBytes() + st.l2.approxBytes() + st.l3a.approxBytes();
+    }
+    return s;
+}
+
+} // namespace libime

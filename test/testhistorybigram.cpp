@@ -339,5 +339,80 @@ int main() {
     testWithEmptyAndNonEmptyCode();
     testWithCodePredict();
     testAppend();
+    // Regression: saveLegacyV4 exports standard v4 global pool without
+    // mutating 0x5 per-app scopes.
+    {
+        using namespace libime;
+        HistoryBigram history;
+        history.add({"全局", "词条"});
+        history.setScope("com.isolated.app");
+        history.add({"隔离", "词条"});
+        std::stringstream v4ss;
+        history.saveLegacyV4(v4ss);
+        HistoryBigram loadedV4;
+        loadedV4.load(v4ss);
+        FCITX_ASSERT(loadedV4.containsBigram("全局", "词条"));
+        FCITX_ASSERT(!loadedV4.containsBigram("隔离", "词条"));
+        // Original 0x5 scope remains intact.
+        FCITX_ASSERT(history.scope() == "com.isolated.app");
+        FCITX_ASSERT(history.containsBigram("隔离", "词条"));
+    }
+    // Evolution regressions: fillPredict frequency weighting (no UTF-8
+    // lexicographic starvation), mergeScope cascade preservation, undo <s> symmetry.
+    {
+        using namespace libime;
+        HistoryBigram h;
+        // Insert 150 low-freq pairs starting with ASCII 'a' (sorted before CJK)
+        for (int i = 0; i < 150; ++i) {
+            h.add({"测试", "a" + std::to_string(i)});
+        }
+        // Insert a high-frequency CJK target sorted far after 'a*'
+        for (int i = 0; i < 20; ++i) {
+            h.add({"测试", "龙腾"});
+        }
+        std::unordered_set<std::string> preds;
+        h.fillPredict(preds, {"测试"}, 5);
+        FCITX_ASSERT(preds.count("龙腾") == 1);
+
+        // mergeScope must cascade evicted pool[0] sentences into pool[1]
+        HistoryBigram mh;
+        mh.setScope("app.dst");
+        for (int i = 0; i < 120; ++i) {
+            mh.add({"目标" + std::to_string(i), "保留"});
+        }
+        mh.setScope("app.src");
+        for (int i = 0; i < 40; ++i) {
+            mh.add({"来源" + std::to_string(i), "合并"});
+        }
+        mh.mergeScope("app.src", "app.dst");
+        mh.setScope("app.dst");
+        FCITX_ASSERT(mh.containsBigram("目标0", "保留"));
+        FCITX_ASSERT(mh.containsBigram("来源0", "合并"));
+
+        // undoLatest symmetry
+        HistoryBigram uh;
+        uh.add({"甲", "乙"});
+        FCITX_ASSERT(uh.containsBigram("甲", "乙"));
+        FCITX_ASSERT(uh.undoLatest({{"甲", ""}, {"乙", ""}}));
+        FCITX_ASSERT(!uh.containsBigram("甲", "乙"));
+        FCITX_ASSERT(uh.isUnknown("甲"));
+        FCITX_ASSERT(uh.isUnknown("<s>"));
+
+        // Confirmed raw>=2 entries must outrank 1-hit Pool-0 noise in fillPredict,
+        // and clear() must reset weightedSize_ cleanly.
+        HistoryBigram ch;
+        for (int i = 0; i < 40; ++i) {
+            ch.add({"今天", "噪词" + std::to_string(i)});
+        }
+        ch.add({"今天", "开会"});
+        ch.add({"今天", "开会"});
+        std::unordered_set<std::string> topPreds;
+        ch.fillPredict(topPreds, {"今天"}, 3);
+        FCITX_ASSERT(topPreds.count("开会") == 1);
+        ch.clear();
+        ch.add({"今天", "休息"});
+        FCITX_ASSERT(ch.containsBigram("今天", "休息"));
+        FCITX_ASSERT(!ch.containsBigram("今天", "开会"));
+    }
     return 0;
 }

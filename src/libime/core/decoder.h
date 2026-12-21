@@ -65,6 +65,17 @@ protected:
         return true;
     }
 
+    virtual bool isExactNode(const LatticeNode * /*node*/) const {
+        return true;
+    }
+
+    virtual bool hasTransitionBonus() const { return false; }
+
+    virtual float transitionBonus(const LatticeNode * /*prev*/,
+                                  const LatticeNode * /*cur*/) const {
+        return 0.0F;
+    }
+
 private:
     std::unique_ptr<DecoderPrivate> d_ptr;
     FCITX_DECLARE_PRIVATE(Decoder);

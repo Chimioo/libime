@@ -82,8 +82,9 @@ public:
     forwardSearch(const Decoder *q, const SegmentGraph &graph, Lattice &lattice,
                   const std::unordered_set<const SegmentGraphNode *> &ignore,
                   size_t beamSize) const;
-    void backwardSearch(const SegmentGraph &graph, Lattice &l, size_t nbest,
-                        float max, float min, size_t beamSize) const;
+    void backwardSearch(const Decoder *q, const SegmentGraph &graph, Lattice &l,
+                        size_t nbest, float max, float min,
+                        size_t beamSize) const;
 
     const Dictionary *dict_;
     const LanguageModelBase *model_;
@@ -103,15 +104,48 @@ bool DecoderPrivate::buildLattice(
                                  {nullptr, &graph.start()}, state, 0));
     }
 
+    struct FrameBucket {
+        std::vector<std::unique_ptr<LatticeNode>> exactNodes;
+        std::vector<std::unique_ptr<LatticeNode>> corrNodes;
+    };
+
     // std::vector is used here to make sure std::make_heap works.
     std::unordered_map<
         std::pair<const SegmentGraphNode *, const SegmentGraphNode *>,
-        std::vector<std::unique_ptr<LatticeNode>>,
+        FrameBucket,
         boost::hash<
             std::pair<const SegmentGraphNode *, const SegmentGraphNode *>>>
         frames;
 
-    auto dictMatchCallback = [this, &graph, &frames, q, frameSize](
+    auto pushToHeap = [this](
+                          std::vector<std::unique_ptr<LatticeNode>> &heap,
+                          std::unique_ptr<LatticeNode> node,
+                          size_t cap) {
+        heap.emplace_back(std::move(node));
+        if (cap == 0) {
+            return;
+        }
+        auto scoreGreaterThan = [](const auto &lhs, const auto &rhs) {
+            return lhs->score() > rhs->score();
+        };
+        if (heap.size() == cap) {
+            for (auto &n : heap) {
+                n->setScore(model_->singleWordScore(n->word()) + n->cost());
+            }
+            std::make_heap(heap.begin(), heap.end(), scoreGreaterThan);
+        } else if (heap.size() == cap + 1) {
+            auto &added = heap.back();
+            added->setScore(model_->singleWordScore(added->word()) +
+                            added->cost());
+            if (scoreGreaterThan(added, heap[0])) {
+                std::push_heap(heap.begin(), heap.end(), scoreGreaterThan);
+                std::pop_heap(heap.begin(), heap.end(), scoreGreaterThan);
+            }
+            heap.pop_back();
+        }
+    };
+
+    auto dictMatchCallback = [this, &graph, &frames, q, frameSize, &pushToHeap](
                                  const SegmentGraphPath &path, WordNode &word,
                                  float adjust,
                                  std::unique_ptr<LatticeNodeData> data) {
@@ -120,49 +154,44 @@ bool DecoderPrivate::buildLattice(
             word.setIdx(idx);
         }
         assert(path.front());
-        auto &frame = frames[std::make_pair(path.front(), path.back())];
-        const bool applyFrameSize =
-            path.front() != &graph.start() && frameSize > 0;
+        auto &bucket = frames[std::make_pair(path.front(), path.back())];
+        const bool isBos = (path.front() == &graph.start());
+        // Dual-track isolation: exact nodes ALWAYS receive the full frameSize
+        // budget and are never evicted by corrections. Correction nodes live in
+        // their own strictly bounded side heap.
+        const size_t exactCap = (!isBos && frameSize > 0) ? frameSize : 0;
+        const size_t corrCap =
+            (frameSize > 0)
+                ? (isBos ? std::min<size_t>(frameSize, 12)
+                         : std::max<size_t>(4, std::min<size_t>(frameSize / 3, 6)))
+                : 0;
+        const bool isFirst =
+            bucket.exactNodes.empty() && bucket.corrNodes.empty();
         auto *node = q->createLatticeNode(
             graph, model_, word.word(), word.idx(), path, model_->nullState(),
-            adjust, std::move(data), frame.empty());
+            adjust, std::move(data), isFirst);
         if (!node) {
             return;
         }
 
-        frame.emplace_back(node);
-        if (!applyFrameSize) {
-            return;
-        }
-        // Make a maximum heap.
-        auto scoreGreaterThan = [](const auto &lhs, const auto &rhs) {
-            return lhs->score() > rhs->score();
-        };
-        // Just reach the limit, initialize the heap.
-        if (frame.size() == frameSize) {
-            for (auto &n : frame) {
-                // Cache the score here.
-                n->setScore(model_->singleWordScore(n->word()) + n->cost());
-            }
-            std::make_heap(frame.begin(), frame.end(), scoreGreaterThan);
-        } else if (frame.size() == frameSize + 1) {
-            // Cache the score here.
-            node->setScore(model_->singleWordScore(node->word()) +
-                           node->cost());
-            // Take a short cut, check if node score greater than minimum
-            if (scoreGreaterThan(node, frame[0])) {
-                std::push_heap(frame.begin(), frame.end(), scoreGreaterThan);
-                std::pop_heap(frame.begin(), frame.end(), scoreGreaterThan);
-            }
-            frame.pop_back();
+        std::unique_ptr<LatticeNode> owned(node);
+        if (q->isExactNode(node)) {
+            pushToHeap(bucket.exactNodes, std::move(owned), exactCap);
+        } else {
+            pushToHeap(bucket.corrNodes, std::move(owned), corrCap);
         }
     };
 
     dict_->matchPrefix(graph, dictMatchCallback, ignore, helper);
 
-    for (auto &[path, nodes] : frames) {
+    for (auto &[path, bucket] : frames) {
         auto &latticeUnit = lattice[path.second];
-        for (auto &node : nodes) {
+        // Dual-track emission: exactNodes and corrNodes are independently
+        // bounded above so corrections never evict exact lattice nodes.
+        for (auto &node : bucket.exactNodes) {
+            latticeUnit.push_back(node.release());
+        }
+        for (auto &node : bucket.corrNodes) {
             latticeUnit.push_back(node.release());
         }
     }
@@ -187,6 +216,7 @@ void DecoderPrivate::forwardSearch(
                        std::tuple<float, LatticeNode *, State>>
         unknownIdCache;
     const auto *start = &graph.start();
+    const bool useTransBonus = q->hasTransitionBonus();
     // forward search
     auto updateForNode = [&](const SegmentGraphBase &,
                              const SegmentGraphNode *graphNode) {
@@ -202,7 +232,7 @@ void DecoderPrivate::forwardSearch(
             LatticeNode *maxNode = nullptr;
             State maxState;
             bool isUnknown = model_->isNodeUnknown(node);
-            if (isUnknown) {
+            if (isUnknown && !useTransBonus) {
                 auto iter = unknownIdCache.find(from);
                 if (iter != unknownIdCache.end()) {
                     std::tie(maxScore, maxNode, maxState) = iter->second;
@@ -225,6 +255,9 @@ void DecoderPrivate::forwardSearch(
                 for (auto &parent : searchFrom | std::views::take(searchSize)) {
                     auto score = parent.score() +
                                  model_->score(parent.state(), node, state);
+                    if (useTransBonus) {
+                        score += q->transitionBonus(&parent, &node);
+                    }
                     if (score > maxScore) {
                         maxScore = score;
                         maxNode = &parent;
@@ -232,7 +265,7 @@ void DecoderPrivate::forwardSearch(
                     }
                 }
 
-                if (isUnknown) {
+                if (isUnknown && !useTransBonus) {
                     unknownIdCache.emplace(
                         std::piecewise_construct, std::forward_as_tuple(from),
                         std::forward_as_tuple(maxScore, maxNode, maxState));
@@ -249,6 +282,88 @@ void DecoderPrivate::forwardSearch(
                 [](const LatticeNode &lhs, const LatticeNode &rhs) {
                     return lhs.score() > rhs.score();
                 });
+            // Dual-track beam protection: ensure corrections can never push
+            // all exact paths outside the forward beam window, while strictly
+            // preserving descending score order inside [0, beamSize) required
+            // by backwardSearch early-break pruning.
+            if (beamSize > 0 && latticeNodes.size() > beamSize) {
+                const size_t minExactInBeam =
+                    std::max<size_t>(2, std::min<size_t>(beamSize / 3, 6));
+                size_t exactInBeam = 0;
+                for (size_t i = 0; i < beamSize; ++i) {
+                    if (q->isExactNode(&latticeNodes[i])) {
+                        ++exactInBeam;
+                    }
+                }
+                if (exactInBeam < minExactInBeam) {
+                    const size_t need = minExactInBeam - exactInBeam;
+                    // Collect up to `need` highest-scoring exact nodes outside beam.
+                    std::vector<size_t> promoteIndices;
+                    promoteIndices.reserve(need);
+                    for (size_t i = beamSize;
+                         i < latticeNodes.size() && promoteIndices.size() < need;
+                         ++i) {
+                        if (q->isExactNode(&latticeNodes[i])) {
+                            promoteIndices.push_back(i);
+                        }
+                    }
+                    // Find lowest-scoring non-exact victim slots inside [0, beamSize).
+                    std::vector<size_t> victimIndices;
+                    victimIndices.reserve(promoteIndices.size());
+                    for (size_t r = beamSize;
+                         r-- > 0 && victimIndices.size() < promoteIndices.size();) {
+                        if (!q->isExactNode(&latticeNodes[r])) {
+                            victimIndices.push_back(r);
+                        }
+                    }
+                    const size_t swapCount =
+                        std::min(promoteIndices.size(), victimIndices.size());
+                    if (swapCount > 0) {
+                        // Extract promoted nodes (descending index order keeps earlier indices valid).
+                        std::vector<std::unique_ptr<LatticeNode>> promoted;
+                        promoted.reserve(swapCount);
+                        for (size_t k = swapCount; k-- > 0;) {
+                            promoted.emplace_back(
+                                latticeNodes
+                                    .release(latticeNodes.begin() +
+                                             promoteIndices[k])
+                                    .release());
+                        }
+                        // Extract victim non-exact nodes (victimIndices is already descending).
+                        std::vector<std::unique_ptr<LatticeNode>> displaced;
+                        displaced.reserve(swapCount);
+                        for (size_t k = 0; k < swapCount; ++k) {
+                            displaced.emplace_back(
+                                latticeNodes
+                                    .release(latticeNodes.begin() +
+                                             victimIndices[k])
+                                    .release());
+                        }
+                        // Insert promoted exact nodes at front of beam and displaced
+                        // nodes just past the beam, then re-sort [0, beamSize) descending.
+                        const size_t curBeam =
+                            std::min(beamSize, latticeNodes.size() + promoted.size());
+                        for (auto &node : promoted) {
+                            latticeNodes.insert(latticeNodes.begin(),
+                                                node.release());
+                        }
+                        for (auto &node : displaced) {
+                            latticeNodes.insert(
+                                latticeNodes.begin() +
+                                    std::min(curBeam, latticeNodes.size()),
+                                node.release());
+                        }
+                        latticeNodes.sort(
+                            latticeNodes.begin(),
+                            latticeNodes.begin() +
+                                static_cast<ptrdiff_t>(
+                                    std::min(beamSize, latticeNodes.size())),
+                            [](const LatticeNode &lhs, const LatticeNode &rhs) {
+                                return lhs.score() > rhs.score();
+                            });
+                    }
+                }
+            }
         }
         return true;
     };
@@ -268,9 +383,11 @@ std::string concatNBest(const std::vector<NBestNode> &pool,
     return result;
 }
 
-void DecoderPrivate::backwardSearch(const SegmentGraph &graph, Lattice &l,
+void DecoderPrivate::backwardSearch(const Decoder *dec,
+                                    const SegmentGraph &graph, Lattice &l,
                                     size_t nbest, float max, float min,
                                     size_t beamSize) const {
+    const bool useTransBonus = dec->hasTransitionBonus();
     auto &lattice = l.d_ptr->lattice_;
     State state;
     // backward search
@@ -362,6 +479,10 @@ void DecoderPrivate::backwardSearch(const SegmentGraph &graph, Lattice &l,
                         } else {
                             score = model_->score(from.state(), *node.node(),
                                                   state);
+                            if (useTransBonus) {
+                                score +=
+                                    dec->transitionBonus(&from, node.node());
+                            }
                             cache[std::make_pair(&std::as_const(from),
                                                  node.node())] = score;
                         }
@@ -460,7 +581,11 @@ bool Decoder::decode(Lattice &l, const SegmentGraph &graph, size_t nbest,
     LIBIME_DEBUG() << "Build Lattice: " << millisecondsTill(t0);
     d->forwardSearch(this, graph, l, ignore, beamSize);
     LIBIME_DEBUG() << "Forward Search: " << millisecondsTill(t0);
-    d->backwardSearch(graph, l, nbest, max, min, nbest * 2);
+    // Preserve enough backward beam headroom (at least 16) so personal/context
+    // rescoring and neural rerankers do not lose strong runner-up paths.
+    const size_t backwardBeam =
+        std::max<size_t>(nbest * 4, std::min<size_t>(beamSize, 16));
+    d->backwardSearch(this, graph, l, nbest, max, min, backwardBeam);
     LIBIME_DEBUG() << "Backward Search: " << millisecondsTill(t0);
     return true;
 }

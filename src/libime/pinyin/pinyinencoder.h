@@ -7,6 +7,7 @@
 #define _FCITX_LIBIME_PINYIN_PINYINENCODER_H_
 
 #include <cstddef>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,11 +17,13 @@
 #include <fcitx-utils/macros.h>
 #include <libime/core/segmentgraph.h>
 #include <libime/pinyin/libimepinyin_export.h>
+#include <libime/pinyin/pinyintap.h>
 
 namespace libime {
 
 class ShuangpinProfile;
 class PinyinCorrectionProfile;
+class PinyinPersonalProfile;
 
 enum class PinyinFuzzyFlag {
     None = 0,
@@ -80,6 +83,28 @@ enum class PinyinFuzzyFlag {
      * @since 1.1.18
      */
     SmartCorrectionFar = 1 << 23,
+    /**
+     * Smart keyboard correction where the typo itself is also a valid
+     * complete pinyin syllable (higher penalty).
+     */
+    SmartCorrectionAmbiguous = 1 << 24,
+    /**
+     * Adjacent transposition within a syllable.
+     */
+    SmartCorrectionSwap = 1 << 25,
+    /**
+     * Accidental adjacent-key graze insertion within or around a syllable.
+     */
+    SmartCorrectionInsert = 1 << 26,
+    /**
+     * Missing key omission within a syllable.
+     */
+    SmartCorrectionOmit = 1 << 27,
+    /**
+     * Missing initial whose remaining vowel segment is also a valid
+     * zero-initial syllable; restricted to multi-syllable dictionary words.
+     */
+    SmartCorrectionOmitInitialAmbiguous = 1 << 28,
 };
 
 using PinyinFuzzyFlags = fcitx::Flags<PinyinFuzzyFlag>;
@@ -265,6 +290,11 @@ public:
     static SegmentGraph parseUserPinyin(std::string pinyin,
                                         const PinyinCorrectionProfile *profile,
                                         PinyinFuzzyFlags flags);
+    static SegmentGraph parseUserPinyin(std::string pinyin,
+                                        const PinyinCorrectionProfile *profile,
+                                        PinyinFuzzyFlags flags,
+                                        std::span<const PinyinTapHint> tapHints,
+                                        const PinyinPersonalProfile *personal = nullptr);
 
     static SegmentGraph parseUserShuangpin(std::string pinyin,
                                            const ShuangpinProfile &sp,

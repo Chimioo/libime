@@ -11,6 +11,7 @@
 #include "libime/pinyin/pinyindictionary.h"
 #include "libime/pinyin/pinyinencoder.h"
 #include "libime/pinyin/pinyinime.h"
+#include "libime/pinyin/pinyinpersonalprofile.h"
 #include "libime/pinyin/pinyinprediction.h"
 #include "testdir.h"
 
@@ -68,5 +69,59 @@ int main() {
         std::count_if(result.begin(), result.end(), [](const auto &item) {
             return std::get<std::string>(item) == "人";
         }) == 1);
+
+    // Ephemeral document entities and one-off HistoryBigram pairs must not
+    // pollute next-word predictions.
+    auto &profile = ime.personalProfile();
+    profile.setActiveApp("org.test.pred");
+    profile.setActiveInputRole(InputRole::ShortMessage);
+    profile.primeEphemeralEntity("量子纠错芯片", 1.8F, 240);
+    model.setHistoryWeight(0.36F);
+    model.history().add({"喜欢", "香蕉皮"});
+    auto cleanPred = prediction.predictWithScore(model.nullState(), {"喜欢"}, {}, 20);
+    auto hasWord = [&cleanPred](std::string_view w) {
+        return std::any_of(cleanPred.begin(), cleanPred.end(),
+                           [w](const auto &item) { return std::get<0>(item) == w; });
+    };
+    FCITX_ASSERT(!hasWord("量子纠错芯片"));
+    FCITX_ASSERT(!hasWord("香蕉皮"));
+
+    // Evolution regressions: setPersonalProfile Mio-HBT reranking + blendHabitsScored monotonicity.
+    prediction.setPersonalProfile(&profile);
+    auto baseScored = prediction.predictWithScore(model.nullState(), {"我"}, {}, 10);
+    FCITX_ASSERT(baseScored.size() >= 3);
+    const std::string targetWord = std::get<0>(baseScored.back());
+    // Train Mio-HBT strongly on targetWord in this active app
+    for (int i = 0; i < 8; ++i) {
+        PinyinUserTwin::CommitObservation obs;
+        obs.ctx = profile.twinContext();
+        obs.word = targetWord;
+        profile.userTwin().observeCommit(obs);
+    }
+    auto twinScored = prediction.predictWithScore(model.nullState(), {"我"}, {}, 10);
+    auto rankOf = [](const auto &list, std::string_view w) -> size_t {
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (std::get<0>(list[i]) == w) return i;
+        }
+        return list.size();
+    };
+    FCITX_ASSERT(rankOf(twinScored, targetWord) <= rankOf(baseScored, targetWord));
+
+    // Verify blendHabitsScored keeps candidate scores monotonically non-increasing
+    PinyinHabitMemory::Exposure exp;
+    PinyinHabitMemory::Suggestion s1;
+    s1.word = "自定义短语甲";
+    s1.score = 2.6F;
+    s1.promote = true;
+    PinyinHabitMemory::Suggestion s2;
+    s2.word = "自定义短语乙";
+    s2.score = 1.1F;
+    s2.promote = false;
+    exp.personal = {s1, s2};
+    PinyinPrediction::blendHabitsScored(twinScored, exp, 12);
+    for (size_t i = 1; i < twinScored.size(); ++i) {
+        FCITX_ASSERT(std::get<1>(twinScored[i - 1]) >=
+                     std::get<1>(twinScored[i]) - 1e-4F);
+    }
     return 0;
 }

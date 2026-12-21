@@ -6,6 +6,7 @@
 #ifndef _FCITX_LIBIME_PINYIN_PINYINMATCHSTATE_P_H_
 #define _FCITX_LIBIME_PINYIN_PINYINMATCHSTATE_P_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -21,12 +22,26 @@
 #include <libime/core/lrucache.h>
 #include <libime/pinyin/pinyindictionary.h>
 #include <libime/pinyin/pinyinmatchstate.h>
+#include <libime/pinyin/pinyinpersonalprofile.h>
+#include <libime/pinyin/pinyinsyllablefst.h>
+#include <libime/pinyin/pinyintap.h>
 #include "libime/core/languagemodel.h"
 #include "libime/core/segmentgraph.h"
 
 namespace libime {
 
-using PinyinTriePosition = std::tuple<uint64_t, size_t, bool>;
+struct PinyinTriePosition {
+    uint64_t pos_ = 0;
+    float extraCost_ = 0.0F;
+    float corrCost_ = 0.0F;
+    uint8_t sylCount_ = 0;
+    uint8_t corrSteps_ = 0;
+    bool isCorrection_ = false;
+    bool isSoftPhonology_ = false;
+    bool requiresMultiSyllable_ = false;
+    std::array<PinyinCorrectionOp, 2> ops_{};
+    uint8_t opCount_ = 0;
+};
 using PinyinTriePositions = std::vector<PinyinTriePosition>;
 
 // Matching result for a specific PinyinTrie.
@@ -46,13 +61,22 @@ struct MatchedPinyinTrieNodes {
 // adjustment score.
 struct PinyinMatchResult {
     PinyinMatchResult(std::string_view s, float value,
-                      std::string_view encodedPinyin, bool isCorrection)
+                      std::string_view encodedPinyin, bool isCorrection,
+                      float corrValue = 0.0F,
+                      std::array<PinyinCorrectionOp, 2> ops = {},
+                      uint8_t opCount = 0, bool isSoftPhonology = false)
         : word_(s, InvalidWordIndex), value_(value),
-          encodedPinyin_(encodedPinyin), isCorrection_(isCorrection) {}
+          encodedPinyin_(encodedPinyin), isCorrection_(isCorrection),
+          isSoftPhonology_(isSoftPhonology), corrValue_(corrValue), ops_(ops),
+          opCount_(opCount) {}
     WordNode word_;
     float value_ = 0.0F;
     std::string encodedPinyin_;
     bool isCorrection_ = false;
+    bool isSoftPhonology_ = false;
+    float corrValue_ = 0.0F;
+    std::array<PinyinCorrectionOp, 2> ops_{};
+    uint8_t opCount_ = 0;
 };
 
 // class to store current SegmentGraphPath leads to this match and the match
@@ -123,6 +147,7 @@ public:
     NodeToMatchedPinyinPathsMap matchedPaths_;
     PinyinTrieNodeCache nodeCacheMap_;
     PinyinMatchResultCache matchCacheMap_;
+    PhoneticEdgeArcMap phoneticArcs_;
 };
 } // namespace libime
 

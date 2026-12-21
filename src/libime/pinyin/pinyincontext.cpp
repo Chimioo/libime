@@ -1047,6 +1047,7 @@ void PinyinContext::setSensitiveField(bool sensitive) {
     FCITX_D();
     if (d->sensitiveField_ != sensitive) {
         d->sensitiveField_ = sensitive;
+        if (sensitive) d->ime_->personalProfile().living().endSession();
         d->lattice_.clear();
         d->matchState_.clear();
         d->segs_ = SegmentGraph();
@@ -2200,6 +2201,7 @@ void PinyinContext::update() {
             float personalScore = 0.0F;
             float ctxScore = 0.0F;
             bool exact = false;
+            float topic = 0;
         };
         std::vector<RankedCandidate> ranked;
         ranked.reserve(d->candidates_.size());
@@ -2323,17 +2325,20 @@ void PinyinContext::update() {
                 return !isCandFullSpan(rc.cand);
             });
 
+        const bool useSequence = useCandLearn && personal.habits().options().enabled &&
+                                 personal.activeInputRole() != InputRole::SearchQuery;
+        const bool useLiving = useSequence && personal.habits().options().livingModel &&
+                               personal.living().isReady();
         // Batch sequence & dynamic scene rerank (AdaptiveOrder 2..6-gram +
         // T-trigram backoff + 5-scene classifier + 128d semantic scene) on the
         // TOP 48 deduplicated full-span composing candidates.
-        if (useCandLearn && personal.habits().options().enabled &&
-            personal.activeInputRole() != InputRole::SearchQuery &&
-            ranked.begin() != fullEndIt) {
+        if (useSequence && ranked.begin() != fullEndIt) {
             std::vector<std::string> seqCtxWords;
             seqCtxWords.reserve(d->contextWords_.size() + d->selected_.size());
             for (const auto &cw : d->contextWords_) {
                 if (!cw.word().empty()) seqCtxWords.push_back(cw.word());
             }
+            const auto committedCount = seqCtxWords.size();
             for (const auto &sw : selectedWords()) {
                 if (!sw.empty()) seqCtxWords.push_back(sw);
             }
@@ -2350,7 +2355,7 @@ void PinyinContext::update() {
                     before += seqCtxWords[k];
                 }
             }
-            if (!before.empty() || personal.habits().options().scenes) {
+            if (!before.empty() || personal.habits().options().scenes || useLiving) {
                 constexpr size_t kMaxSeqBatch = 48;
                 const size_t fullCount = static_cast<size_t>(
                     std::distance(ranked.begin(), fullEndIt));
@@ -2378,15 +2383,24 @@ void PinyinContext::update() {
                     std::span<const std::string_view>(pyViews.data(), bn),
                     std::span<float>(seqBonuses.data(), bn),
                     std::span<uint8_t>(seqOrders.data(), bn));
-                // Also run Living v2 zero-Transformer-step composing homophone
-                // scoring (reuses cached KV-Cache + L3a + L1, ~0.02 ms) when ready!
+                // Reuse the same full-span candidate batch for both Living signals.
                 std::array<float, kMaxSeqBatch> livingLifts{};
-                if (personal.habits().options().livingModel &&
-                    personal.living().isReady() && !seqCtxWords.empty()) {
+                if (useLiving && !seqCtxWords.empty()) {
                     personal.living().scoreCandidatesBatch(
                         personal.livingContext(), seqCtxWords,
                         std::span<const std::string_view>(wordViews.data(), bn),
-                        std::span<float>(livingLifts.data(), bn));
+                        std::span<float>(livingLifts.data(), bn), committedCount);
+                }
+                if (useLiving && bn > 3) {
+                    std::array<float, kMaxSeqBatch> topic{};
+                    personal.living().scoreTopicsBatch(
+                        personal.livingContext(), std::span(wordViews).first(bn),
+                        std::span(pyViews).first(bn), std::span(topic).first(bn));
+                    for (size_t k = 0; k < bn; ++k) {
+                        if (topic[k] > 0 && !isCandCorrection(ranked[k].cand)) {
+                            ranked[k].topic = topic[k];
+                        }
+                    }
                 }
                 const float wSeqCompose = personal.userTwin().rerankWeight(
                     PinyinUserTwin::RerankMode::Compose,
@@ -2605,6 +2619,28 @@ void PinyinContext::update() {
             }
         } else {
             d->effectiveExactProtectMargin_ = d->ime_->exactCorrectionMargin();
+        }
+
+        // Only compete for the third slot, after exact/correction protection.
+        // Move whole ranked records so text, selection range and learning agree.
+        if (useLiving && ranked.size() > 3 && isCandFullSpan(ranked[2].cand)) {
+            const size_t n = std::min<size_t>(16, ranked.size());
+            size_t winner = 2;
+            constexpr float topicWeight = 2.0F;
+            float best = ranked[2].cand.score() + topicWeight * ranked[2].topic;
+            for (size_t i = 3; i < n; ++i) {
+                if (ranked[i].topic <= 0) continue;
+                const float score =
+                    ranked[i].cand.score() + topicWeight * ranked[i].topic;
+                if (score > best) {
+                    best = score;
+                    winner = i;
+                }
+            }
+            if (winner > 2 && !hasStrongPersonalPref(ranked[2].cand)) {
+                std::rotate(ranked.begin() + 2, ranked.begin() + winner,
+                            ranked.begin() + winner + 1);
+            }
         }
 
         d->candidates_.clear();

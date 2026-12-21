@@ -3412,6 +3412,7 @@ bool PinyinPersonalProfile::isKnownPersonalWord(std::string_view word) const {
 }
 
 void PinyinPersonalProfile::setCandidateLearningEnabled(bool enabled) {
+    if (!enabled) d_ptr->living_.endSession();
     d_ptr->candidateLearningEnabled_ = enabled;
 }
 
@@ -3432,12 +3433,12 @@ void PinyinPersonalProfile::setActiveApp(std::string_view appId) {
     if (d_ptr->activeApp_ == norm) {
         return;
     }
+    d_ptr->living_.endSession();
     d_ptr->activeApp_ = norm;
     const std::string nextResolved = d_ptr->resolveAppId(norm);
     d_ptr->refreshPrefScope();
     if (prevResolved != nextResolved) {
         habits().breakSequence();
-        d_ptr->living_.breakSequence();
         if (prevPrefix != d_ptr->prefPrefix_) {
             d_ptr->twin_.resetTopicContext();
         }
@@ -3461,7 +3462,7 @@ void PinyinPersonalProfile::setActiveInputRole(InputRole role) {
     const InputRole next = static_cast<InputRole>(inputRoleIndex(role));
     if (d_ptr->activeInputRole_ != next) {
         habits().breakSequence();
-        d_ptr->living_.breakSequence();
+        d_ptr->living_.endSession();
         d_ptr->twin_.resetTopicContext();
         d_ptr->activeInputRole_ = next;
         d_ptr->scoringRevision_++;

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -35,6 +36,9 @@ constexpr int kRank = 16;
 constexpr int kL2Cap = 2048;
 constexpr size_t kMaxScopes = 16;
 constexpr uint64_t kSequenceTimeoutSec = 45;
+constexpr uint64_t kTopicWindowClauses = 12;
+constexpr uint64_t kTopicLifetimeSec = 120;
+constexpr size_t kTopicMaxMentions = 96;
 constexpr size_t kMaxL1Contexts = 4096;
 constexpr size_t kMaxL1Followers = 16;
 constexpr size_t kMaxL1WordClauses = 16384;
@@ -1031,8 +1035,8 @@ struct L1State {
         }
     }
 
-    void enforcePhrasePinyinCap() {
-        if (phrasePinyin.size() <= kMaxL1PhrasePinyin) {
+    void enforcePhrasePinyinCap(UndoItem *undo = nullptr) {
+        if (phrasePinyin.size() < kMaxL1PhrasePinyin) {
             return;
         }
         auto victim = phrasePinyin.end();
@@ -1049,6 +1053,7 @@ struct L1State {
             }
         }
         if (victim != phrasePinyin.end()) {
+            if (undo) undo->pyEdits.emplace_back(victim->first, true, victim->second);
             phrasePinyin.erase(victim);
         }
     }
@@ -1067,7 +1072,7 @@ struct L1State {
                     pit->second = nextPy;
                 }
             } else {
-                enforcePhrasePinyinCap();
+                enforcePhrasePinyinCap(&undo);
                 undo.pyEdits.emplace_back(nextWord, false, std::string{});
                 phrasePinyin[nextWord] = nextPy;
             }
@@ -1825,6 +1830,20 @@ struct PinyinLivingModel::Impl {
     mutable ScopeKey lastScope{};
     mutable uint64_t lastEventSec = 0;
 
+    // One active editor only. No persistence, shared fallback or generated picks.
+    struct Mention {
+        std::string word, spelling;
+        int64_t commit;
+        uint64_t clause, time;
+    };
+    std::deque<Mention> mentions;
+    uint64_t clause = 0;
+    std::vector<std::string> committed;
+    bool sameSession(const ScopeKey &key, uint64_t now) const {
+        return key == lastScope && now >= lastEventSec &&
+               now - lastEventSec <= kSequenceTimeoutSec;
+    }
+
     int64_t nextCommitId = 1;
     int64_t lastCommitId = 0;
     mutable ModelFingerprint loadedFp{};
@@ -2010,9 +2029,18 @@ struct PinyinLivingModel::Impl {
         ensureKV(*m);
 
         // Reset sequence on app/role change or long pause (> 45s)
-        if (scopeKey != lastScope ||
-            (lastEventSec > 0 && ctx.now > lastEventSec + kSequenceTimeoutSec)) {
+        if (!sameSession(scopeKey, ctx.now)) {
             kv.reset();
+            mentions.clear();
+            committed.clear();
+        }
+        if (priorWords.empty() || clause == 0) {
+            ++clause;
+        }
+        while (!mentions.empty() &&
+               (clause - mentions.front().clause > kTopicWindowClauses ||
+                ctx.now - mentions.front().time > kTopicLifetimeSec)) {
+            mentions.pop_front();
         }
         lastScope = scopeKey;
         lastEventSec = ctx.now;
@@ -2065,6 +2093,14 @@ struct PinyinLivingModel::Impl {
             const std::string segInits =
                 isInVocab ? m->wordInitials[wid] : extractPinyinInitials(segPy);
 
+            if (!isPredictionPick && w.size() <= 32 && isAllHan(w) &&
+                utf8CharCount(w) >= 2 && !segStripPy.empty() && segStripPy.size() <= 48) {
+                if (mentions.size() >= kTopicMaxMentions) {
+                    mentions.pop_front();
+                }
+                mentions.push_back({w, segStripPy, cid, clause, ctx.now});
+            }
+
             // Learn transition FROM current context -> w (only if >= 1 prior word)
             if (!kv.words.empty()) {
                 float p0 = 0.0F;
@@ -2106,6 +2142,7 @@ struct PinyinLivingModel::Impl {
             // Advance KV-Cache with the committed token!
             runStep(*m, kv, scratch, w);
         }
+        committed = kv.words;
         st.l1.pushUndo(std::move(l1Undo));
         return static_cast<uint64_t>(cid);
     }
@@ -2159,7 +2196,46 @@ bool PinyinLivingModel::isReady() const {
     return d_->ready.load(std::memory_order_acquire);
 }
 
-void PinyinLivingModel::breakSequence() { d_->kv.reset(); }
+void PinyinLivingModel::breakSequence() {
+    d_->kv.reset();
+    d_->committed.clear();
+}
+
+void PinyinLivingModel::endSession() {
+    breakSequence();
+    d_->mentions.clear();
+    d_->clause = 0;
+    d_->lastCommitId = 0;
+}
+
+void PinyinLivingModel::scoreTopicsBatch(
+    const Context &ctx, std::span<const std::string_view> candidates,
+    std::span<const std::string_view> pinyins, std::span<float> out) const {
+    std::fill(out.begin(), out.end(), 0.0F);
+    if (ctx.role == 1 || d_->mentions.empty() ||
+        !d_->sameSession(Impl::normalizeScope(ctx), ctx.now)) return;
+    const size_t n = std::min({candidates.size(), pinyins.size(), out.size()});
+    for (size_t i = 0; i < n; ++i) {
+        if (candidates[i].size() < 6 || pinyins[i].empty()) continue;
+        uint64_t last = 0;
+        for (auto it = d_->mentions.rbegin(); it != d_->mentions.rend(); ++it) {
+            if (ctx.now - it->time > kTopicLifetimeSec) {
+                break;
+            }
+            if (it->word != candidates[i] || it->clause == last ||
+                it->spelling != stripPinyin(pinyins[i])) {
+                continue;
+            }
+            // One vote per clause. A second independent mention is stronger.
+            out[i] += 1.0F / (1.0F + 0.14F * (d_->clause - it->clause));
+            last = it->clause;
+            if (out[i] >= 1.5F) {
+                out[i] = 1.5F;
+                break;
+            }
+        }
+    }
+}
 
 uint64_t PinyinLivingModel::observeCommit(
     const Context &ctx, std::span<const std::string> priorWords,
@@ -2730,7 +2806,7 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::completePrefix(
 void PinyinLivingModel::scoreCandidatesBatch(
     const Context &ctx, std::span<const std::string> sentenceWords,
     std::span<const std::string_view> candidates,
-    std::span<float> outLogLifts) const {
+    std::span<float> outLogLifts, size_t committedCount) const {
     const size_t n = std::min(candidates.size(), outLogLifts.size());
     if (n == 0 || ctx.role == 1 || sentenceWords.empty()) {
         return;
@@ -2751,6 +2827,18 @@ void PinyinLivingModel::scoreCandidatesBatch(
     }
     if (tokens.empty()) {
         return;
+    }
+    // KenLM retains only two words. Recover the actual committed clause
+    // only on a verified suffix, before any partially selected lattice words.
+    const auto &history = d_->committed;
+    if (committedCount && committedCount <= sentenceWords.size() &&
+        history.size() > committedCount && d_->sameSession(scopeKey, ctx.now) &&
+        std::equal(sentenceWords.begin(), sentenceWords.begin() + committedCount,
+                   history.end() - committedCount)) {
+        tokens.assign(history.begin(), history.end());
+        for (const auto &word : sentenceWords.subspan(committedCount)) {
+            for (auto &seg : m->segmentForLiving(word)) tokens.push_back(std::move(seg));
+        }
     }
     // Reuses cached KV-Cache when sentenceWords unchanged (zero Transformer work!)
     syncKVCache(*m, d_->kv, d_->scratch, tokens);
@@ -2799,13 +2887,14 @@ void PinyinLivingModel::scoreCandidatesBatch(
             sumBase += validZs[k];
         }
         const float meanBase = sumBase / static_cast<float>(baseK);
-        // Convert natural-log advantage to bounded log10-scale composing lift.
+        // Convert to log10 decoder units. Scale and cap chosen on home dev
+        // with the longer clause available (full spelling and initials).
         constexpr float kNatToLog10 = 0.4342945F;
         for (size_t i = 0; i < n; ++i) {
             if (zVals[i] > meanBase + 0.35F) {
                 const float lift = std::clamp(
-                    (zVals[i] - meanBase - 0.35F) * kNatToLog10 * 0.45F, 0.0F,
-                    0.85F);
+                    (zVals[i] - meanBase - 0.35F) * kNatToLog10 * 0.80F, 0.0F,
+                    1.25F);
                 outLogLifts[i] = std::max(outLogLifts[i], lift);
             }
         }
@@ -2854,36 +2943,34 @@ bool PinyinLivingModel::undoLastCommit(const Context &ctx) {
 
 bool PinyinLivingModel::undoCommit(const Context &ctx,
                                    uint64_t expectedCommitId) {
-    if (expectedCommitId != 0 &&
-        d_->lastCommitId != static_cast<int64_t>(expectedCommitId)) {
+    const auto scopeKey = Impl::normalizeScope(ctx);
+    if (d_->lastCommitId <= 0 || scopeKey != d_->lastScope ||
+        (expectedCommitId != 0 &&
+         expectedCommitId != static_cast<uint64_t>(d_->lastCommitId))) {
         return false;
     }
-    const auto scopeKey = Impl::normalizeScope(ctx);
     auto it = d_->scopes.find(scopeKey);
     if (it == d_->scopes.end()) {
         return false;
     }
-    const int64_t targetCid =
-        expectedCommitId != 0 ? static_cast<int64_t>(expectedCommitId)
-                              : d_->lastCommitId;
-    bool changed = false;
-    changed |= it->second.l1.undoLast(targetCid);
-    if (targetCid > 0) {
-        it->second.l2.undoCommit(targetCid);
-        if (d_->lastCommitId == targetCid) {
-            d_->lastCommitId = 0;
-        }
-        changed = true;
-    }
-    changed |= it->second.l3a.undoLast(targetCid);
-    d_->kv.reset();
-    return changed;
+    const int64_t targetCid = d_->lastCommitId;
+    if (!it->second.l1.undoLast(targetCid)) return false;
+    it->second.l2.undoCommit(targetCid);
+    it->second.l3a.undoLast(targetCid);
+    std::erase_if(d_->mentions, [targetCid](const auto &m) { return m.commit == targetCid; });
+    d_->lastCommitId = 0;
+    breakSequence();
+    return true;
 }
 
 void PinyinLivingModel::forgetWord(std::string_view word) {
     if (word.empty()) {
         return;
     }
+    // Old undo snapshots must never reintroduce a forgotten spelling/bias.
+    d_->lastCommitId = 0;
+    breakSequence();
+    std::erase_if(d_->mentions, [word](const auto &m) { return m.word == word; });
     d_->blockedWords.emplace(word);
     int wid = -1;
     if (auto m = d_->getModel()) {
@@ -2904,7 +2991,7 @@ void PinyinLivingModel::forgetWord(std::string_view word) {
 void PinyinLivingModel::clearApp(std::string_view app) {
     std::erase_if(d_->scopes,
                   [&](const auto &kv) { return kv.first.app == app; });
-    d_->kv.reset();
+    if (d_->lastScope.app == app) endSession();
 }
 
 void PinyinLivingModel::mergeApp(std::string_view fromApp,
@@ -2912,6 +2999,7 @@ void PinyinLivingModel::mergeApp(std::string_view fromApp,
     if (fromApp.empty() || toApp.empty() || fromApp == toApp) {
         return;
     }
+    endSession();
     std::vector<ScopeKey> keysToMove;
     for (const auto &[k, _] : d_->scopes) {
         if (k.app == fromApp) {
@@ -3036,8 +3124,7 @@ void PinyinLivingModel::mergeApp(std::string_view fromApp,
 void PinyinLivingModel::clearUserState() {
     d_->scopes.clear();
     d_->blockedWords.clear();
-    d_->kv.reset();
-    d_->lastCommitId = 0;
+    endSession();
 }
 
 bool PinyinLivingModel::saveUserState(std::ostream &out) const {
@@ -3275,9 +3362,10 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
             if (!readStr(in, w) || !readStr(in, py)) {
                 return false;
             }
-            st.l1.phrasePinyin[std::move(w)] = std::move(py);
+            if (st.l1.phrasePinyin.size() < kMaxL1PhrasePinyin) {
+                st.l1.phrasePinyin[std::move(w)] = std::move(py);
+            }
         }
-        st.l1.enforcePhrasePinyinCap();
 
         int dim = 0;
         int step = 0;
@@ -3354,6 +3442,7 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
         loaded.emplace(std::move(key), std::move(st));
     }
 
+    endSession();
     d_->blockedWords = std::move(blocked);
     d_->scopes = std::move(loaded);
     d_->loadedFp = fp;

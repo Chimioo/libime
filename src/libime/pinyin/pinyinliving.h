@@ -101,19 +101,29 @@ public:
                    std::string_view rawPinyin,
                    size_t maxResults = 3) const;
 
-    /// Fast composing homophone batch scorer reusing cached KV-Cache + L3a +
-    /// L1/L2 (~0.02 ms, zero extra Transformer steps when context matches).
+    /// Score homophones with L0/L3a and L1. committedCount excludes any
+    /// partially selected words, allowing verified reuse of the longer clause.
     void scoreCandidatesBatch(const Context &ctx,
                               std::span<const std::string> sentenceWords,
                               std::span<const std::string_view> candidates,
-                              std::span<float> outLogLifts) const;
+                              std::span<float> outLogLifts,
+                              size_t committedCount = 0) const;
+
+    /// Return bounded recency evidence only for exact word/pronunciation pairs.
+    /// This volatile session is separate from the persisted app profile.
+    void scoreTopicsBatch(const Context &ctx,
+                          std::span<const std::string_view> candidates,
+                          std::span<const std::string_view> pinyins,
+                          std::span<float> out) const;
+    /// Discard volatile context on focus, privacy, app or role boundaries.
+    void endSession();
 
     /// Roll back the most recent commit's L1/L2/L3a updates.
     bool undoLastCommit(const Context &ctx);
     /// Roll back only if the most recent commit matches `expectedCommitId`
     /// (or any latest commit if `expectedCommitId == 0`).
     bool undoCommit(const Context &ctx, uint64_t expectedCommitId);
-    /// Break active clause KV-Cache (e.g. send, punctuation, focus/app switch).
+    /// End the clause (send or punctuation), retaining session topic mentions.
     void breakSequence();
     /// Permanently forget a phrase across L1, L2, and L3a (all scopes).
     void forgetWord(std::string_view word);

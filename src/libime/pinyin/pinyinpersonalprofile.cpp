@@ -741,6 +741,7 @@ public:
 
     std::string activeApp_;
     InputRole activeInputRole_ = InputRole::General;
+    int livingPeer_ = 0;
     TouchPosture activePosture_ = TouchPosture::Portrait;
     bool candidateLearningEnabled_ = true;
 
@@ -3127,7 +3128,16 @@ const PinyinLivingModel &PinyinPersonalProfile::living() const {
 
 PinyinLivingModel::Context PinyinPersonalProfile::livingContext() const {
     const auto hctx = habitContext();
-    return PinyinLivingModel::Context{hctx.app, hctx.role, hctx.now};
+    const int peer = d_ptr->livingPeer_;
+    return {peer ? activeApp() : hctx.app, hctx.role, hctx.now, peer};
+}
+
+void PinyinPersonalProfile::setLivingPeer(int peer) {
+    if (peer < 0 || peer > 6 || activeApp().empty()) peer = 0;
+    if (peer == d_ptr->livingPeer_) return;
+    d_ptr->living_.endSession();
+    d_ptr->livingPeer_ = peer;
+    ++d_ptr->scoringRevision_;
 }
 
 PinyinUserTwin::Context PinyinPersonalProfile::twinContext() const {
@@ -3434,6 +3444,7 @@ void PinyinPersonalProfile::setActiveApp(std::string_view appId) {
         return;
     }
     d_ptr->living_.endSession();
+    d_ptr->livingPeer_ = 0;
     d_ptr->activeApp_ = norm;
     const std::string nextResolved = d_ptr->resolveAppId(norm);
     d_ptr->refreshPrefScope();

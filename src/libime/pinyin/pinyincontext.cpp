@@ -2073,12 +2073,12 @@ void PinyinContext::update() {
         const bool useLiving = useSequence && opts.livingModel && personal.living().isReady();
         std::unordered_map<std::string, float> recalled;
         const std::string_view raw(userInput());
-        if (useLiving && !d->sp_ && start == 0 && raw.size() >= 2 && raw.size() <= 5 &&
+        if (useLiving && !d->sp_ && start == 0 && raw.size() >= 2 && raw.size() <= 36 &&
             std::ranges::all_of(raw, [](char c) { return c >= 'a' && c <= 'z'; })) {
             // Protect all exact spellings, including multi-syllable input like mama.
             const auto &trie = PinyinSyllableTrie::instance();
-            std::array<bool, 6> complete{true};
-            for (size_t end = 1; end <= raw.size(); ++end) {
+            std::array<bool, 7> complete{true};
+            for (size_t end = 1; raw.size() <= 6 && end <= raw.size(); ++end) {
                 for (size_t from = 0; from < end; ++from) {
                     if (!complete[from]) continue;
                     const auto id = trie.findNode(raw.substr(from, end - from));
@@ -2088,42 +2088,54 @@ void PinyinContext::update() {
                     }
                 }
             }
-            if (!complete[raw.size()]) {
-                const auto proposals = personal.living().recallInitials(
-                    personal.livingContext(), contextWords(), raw);
-                if (!proposals.empty()) {
-                    std::unordered_set<std::string> existing;
-                    for (const auto &c : d->candidates_) {
-                        if (isFullSpan(bos, fullEndSpan, c, d->effectiveCandidateEnd(c)) &&
-                            !d->isCandidateCorrection(c)) existing.insert(c.toString());
+            const bool initials = raw.size() <= 6 && !complete[raw.size()];
+            const auto proposals = initials
+                ? personal.living().recallInitials(personal.livingContext(), contextWords(), raw)
+                : personal.living().recallSpelling(personal.livingContext(), raw);
+            if (!proposals.empty()) {
+                std::unordered_set<std::string> existing;
+                for (const auto &c : d->candidates_) {
+                    if (isFullSpan(bos, fullEndSpan, c, d->effectiveCandidateEnd(c)) &&
+                        !d->isCandidateCorrection(c)) existing.insert(c.toString());
+                }
+                for (const auto &p : proposals) {
+                    std::vector<char> code;
+                    try {
+                        code = PinyinEncoder::encodeFullPinyin(p.pinyin);
+                    } catch (const std::invalid_argument &) {
+                        continue;
                     }
+                    if (code.empty() || (initials && code.size() != 2 * raw.size())) continue;
+                    if (!initials && existing.contains(p.word)) continue;
+                    recalled.emplace(p.word, p.prob);
+                    if (!existing.insert(p.word).second) continue;
                     d->auxGraphs_.push_back({SegmentGraph(std::string(raw))});
                     auto &g = d->auxGraphs_.back().graph;
                     SegmentGraphPath path{&g.start()};
-                    for (size_t k = 1; k <= raw.size(); ++k) {
-                        g.addNext(k - 1, k);
-                        path.push_back(&g.ensureNode(k));
-                    }
-                    for (const auto &p : proposals) {
-                        std::vector<char> code;
-                        try {
-                            code = PinyinEncoder::encodeFullPinyin(p.pinyin);
-                        } catch (const std::invalid_argument &) {
-                            continue;
+                    // Full spelling uses real syllable boundaries. Initials
+                    // consume one key per syllable.
+                    size_t offset = 0;
+                    for (size_t i = 0; i < code.size() / 2; ++i) {
+                        size_t end = offset + 1;
+                        if (!initials) {
+                            const auto sep = p.pinyin.find('\'', offset + i);
+                            end = sep == std::string::npos ? raw.size() : sep - i;
                         }
-                        if (code.size() != 2 * raw.size()) continue;
-                        recalled.emplace(p.word, p.prob);
-                        if (!existing.insert(p.word).second) continue;
-                        auto data = std::make_unique<PinyinLatticeNodePrivate>(
-                            std::string_view(code.data(), code.size()), false);
-                        auto node = std::make_unique<PinyinLatticeNode>(
-                            p.word, d->ime_->model()->index(p.word), path, state,
-                            0.0F, std::move(data));
-                        const float score = d->ime_->model()->score(state, *node, node->state());
-                        node->setScore(score);
-                        d->candidates_.emplace_back(SentenceResult::Sentence{node.get()}, score);
-                        d->livingNodes_.push_back(std::move(node));
+                        if (end <= offset || end > raw.size()) break;
+                        g.addNext(offset, end);
+                        path.push_back(&g.ensureNode(end));
+                        offset = end;
                     }
+                    if (offset != raw.size() || code.size() != 2 * (path.size() - 1)) continue;
+                    auto data = std::make_unique<PinyinLatticeNodePrivate>(
+                        std::string_view(code.data(), code.size()), false);
+                    auto node = std::make_unique<PinyinLatticeNode>(
+                        p.word, d->ime_->model()->index(p.word), path, state,
+                        0.0F, std::move(data));
+                    const float score = d->ime_->model()->score(state, *node, node->state());
+                    node->setScore(score);
+                    d->candidates_.emplace_back(SentenceResult::Sentence{node.get()}, score);
+                    d->livingNodes_.push_back(std::move(node));
                 }
             }
         }

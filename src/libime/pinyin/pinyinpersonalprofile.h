@@ -307,6 +307,7 @@ public:
     std::string resolvedActiveApp() const;
     bool isActiveAppIsolated() const;
     void setActiveInputRole(InputRole role);
+    void setLivingPeer(int peer);
     InputRole activeInputRole() const;
     void setCandidateLearningEnabled(bool enabled);
     bool candidateLearningEnabled() const;

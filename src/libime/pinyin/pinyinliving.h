@@ -35,6 +35,7 @@ public:
         std::string app;
         int role = 0; // 1 = SearchQuery (excluded)
         uint64_t now = 0;
+        int peer = 0; // 0 = default, 1..6 = user-selected app-local slots
     };
 
     struct Prediction {
@@ -105,6 +106,9 @@ public:
     std::vector<Prediction> recallInitials(const Context &ctx,
                                            std::span<const std::string> prior,
                                            std::string_view raw) const;
+
+    std::vector<Prediction> recallSpelling(const Context &ctx, std::string_view raw) const;
+    void clearPeer(std::string_view app, int peer);
 
     /// Score homophones with L0/L3a and L1. committedCount excludes any
     /// partially selected words, allowing verified reuse of the longer clause.

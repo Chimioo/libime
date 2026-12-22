@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #include "pinyinime.h"
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <algorithm>
+#endif
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -29,7 +31,9 @@ public:
         : fcitx::QPtrHolder<PinyinIME>(q), dict_(std::move(dict)),
           model_(std::move(model)),
           decoder_(std::make_unique<PinyinDecoder>(dict_.get(), model_.get())) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         decoder_->setIME(q);
+#endif
         model_->setCodeExtractor([](const WordNode *node) -> std::string {
             if (const auto *pinyinNode =
                     dynamic_cast<const PinyinLatticeNode *>(node)) {
@@ -59,18 +63,24 @@ public:
     float maxDistance_ = std::numeric_limits<float>::max();
     float minPath_ = -std::numeric_limits<float>::max();
     PinyinPreeditMode preeditMode_ = PinyinPreeditMode::RawText;
+#ifdef MIO_ENABLE_SMART_LEARNING
     bool adaptiveCorrectionLearning_ = true;
     bool adaptiveCandidateLearning_ = true;
     bool adaptiveBackspaceLearning_ = true;
     PinyinPersonalProfile personalProfile_;
+#endif
 };
 
 PinyinIME::PinyinIME(std::unique_ptr<PinyinDictionary> dict,
                      std::unique_ptr<UserLanguageModel> model)
     : d_ptr(std::make_unique<PinyinIMEPrivate>(this, std::move(dict),
+#ifdef MIO_ENABLE_SMART_LEARNING
                                                std::move(model))) {
     d_ptr->personalProfile_.bindHistory(d_ptr->model_->history());
 }
+#else
+                                               std::move(model))) {}
+#endif
 
 PinyinIME::~PinyinIME() {}
 
@@ -236,6 +246,7 @@ PinyinIME::correctionProfile() const {
     return d->correctionProfile_;
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 void PinyinIME::setAdaptiveCorrectionLearning(bool enabled) {
     FCITX_D();
     if (d->adaptiveCorrectionLearning_ != enabled) {
@@ -315,4 +326,5 @@ void PinyinIME::forgetPersonalWord(std::string_view word) {
     d->personalProfile_.forgetWord(word);
 }
 
+#endif
 } // namespace libime

@@ -6,10 +6,14 @@
 #ifndef _FCITX_LIBIME_PINYIN_PINYINCORRECTIONPROFILE_H_
 #define _FCITX_LIBIME_PINYIN_PINYINCORRECTIONPROFILE_H_
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <cstdint>
+#endif
 #include <memory>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <span>
 #include <string_view>
+#endif
 #include <unordered_map>
 #include <vector>
 #include <fcitx-utils/macros.h>
@@ -28,6 +32,7 @@ enum class BuiltinPinyinCorrectionProfile {
      * Pinyin correction based on qwerty keyboard
      */
     Qwerty,
+#ifdef MIO_ENABLE_SMART_LEARNING
     /**
      * Spatial-driven smart correction based on 2D QWERTY geometry with
      * compact ranked typo index and continuous touch-likelihood scoring.
@@ -53,6 +58,7 @@ struct LIBIMEPINYIN_EXPORT SmartSyllableEntry {
     PinyinFuzzyFlags flags{PinyinFuzzyFlag::None};
     SmartTypoKind kind = SmartTypoKind::CloseSub;
     uint8_t rank = 0;
+#endif
 };
 
 class PinyinCorrectionProfilePrivate;
@@ -85,23 +91,38 @@ public:
     virtual ~PinyinCorrectionProfile();
 
     /**
+#ifdef MIO_ENABLE_SMART_LEARNING
      * Return the updated pinyin map.
+#else
+     * Return the updated pinyin map
+#endif
      *
+#ifdef MIO_ENABLE_SMART_LEARNING
      * For SmartQwerty, this remains compact (standard PinyinMap) while typo
      * candidates live in the ranked, deduplicated smartTypoEntries() index.
+#else
+     * New entries will be marked with PinyinFuzzyFlag::Correction
+#endif
      *
      * @see getPinyinMapV2
      */
     const PinyinMap &pinyinMap() const;
+#ifdef MIO_ENABLE_SMART_LEARNING
 
+#endif
     /**
      * Return the correction mapping.
      *
      * E.g. w may be corrected to q,e, the mapping will contain {'w': ['q',
      * 'e']}.
+#ifndef MIO_ENABLE_SMART_LEARNING
+     *
+     * @see getPinyinMapV2
+#endif
      */
     const std::unordered_map<char, std::vector<char>> &correctionMap() const;
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     /**
      * Return ranked, deduplicated smart typo syllable candidates for raw
      * segment `pinyin` (zero-allocation lookup). Empty for non-Smart profiles.
@@ -137,6 +158,7 @@ public:
      */
     bool isSmart() const;
 
+#endif
 private:
     FCITX_DECLARE_PRIVATE(PinyinCorrectionProfile);
     std::unique_ptr<PinyinCorrectionProfilePrivate> d_ptr;

@@ -6,19 +6,24 @@
 #ifndef _FCITX_LIBIME_PINYIN_PINYINDECODER_P_H_
 #define _FCITX_LIBIME_PINYIN_PINYINDECODER_P_H_
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <array>
 #include <cstdint>
+#endif
 #include <string>
 #include <string_view>
 #include <libime/core/historybigram.h>
 #include <libime/core/languagemodel.h>
 #include <libime/core/lattice.h>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <libime/pinyin/pinyinpersonalprofile.h>
+#endif
 
 namespace libime {
 
 class PinyinLatticeNodePrivate : public LatticeNodeData {
 public:
+#ifdef MIO_ENABLE_SMART_LEARNING
     PinyinLatticeNodePrivate(std::string_view encodedPinyin, bool isCorrection,
                              bool = false, float corrCost = 0.0F,
                              std::array<PinyinCorrectionOp, 2> ops = {},
@@ -26,14 +31,20 @@ public:
         : encodedPinyin_(encodedPinyin), isCorrection_(isCorrection),
           isSoftPhonology_(isSoftPhonology), corrCost_(corrCost), ops_(ops),
           opCount_(opCount) {}
+#else
+    PinyinLatticeNodePrivate(std::string_view encodedPinyin, bool isCorrection)
+        : encodedPinyin_(encodedPinyin), isCorrection_(isCorrection) {}
+#endif
 
     std::string encodedPinyin_;
     bool isCorrection_ = false;
+#ifdef MIO_ENABLE_SMART_LEARNING
     bool isSoftPhonology_ = false;
     float corrCost_ = 0.0F;
     float latticePersonalBoost_ = 0.0F;
     std::array<PinyinCorrectionOp, 2> ops_{};
     uint8_t opCount_ = 0;
+#endif
 };
 
 class PinyinWordNode : public WordNode {

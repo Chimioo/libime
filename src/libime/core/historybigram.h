@@ -39,14 +39,18 @@ public:
     void load(std::istream &in);
     void loadText(std::istream &in);
     void save(std::ostream &out);
+#ifdef MIO_ENABLE_SMART_LEARNING
     void saveLegacyV4(std::ostream &out);
+#endif
     void dump(std::ostream &out);
     void clear();
+#ifdef MIO_ENABLE_SMART_LEARNING
     // Empty scope selects the shared history, including legacy records.
     const std::string &scope() const;
     void setScope(const std::string &scope);
     bool clearScope(const std::string &scope);
     void mergeScope(const std::string &source, const std::string &target);
+#endif
 
     /// Set unknown probability penatly.
     /// \param unknown is a log probability.
@@ -111,6 +115,7 @@ public:
     void addWithContext(const std::vector<WordWithCode> &context,
                         std::vector<WordWithCode> newSentence);
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     /**
      * Undo the most recent commit if it still matches the latest entry in pool 0
      * (either exact match or appended suffix via maybeAppendToLatestSentence).
@@ -118,6 +123,7 @@ public:
      */
     bool undoLatest(const std::vector<WordWithCode> &sentence);
 
+#endif
 private:
     std::unique_ptr<HistoryBigramPrivate> d_ptr;
     FCITX_DECLARE_PRIVATE(HistoryBigram);

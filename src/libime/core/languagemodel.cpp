@@ -99,7 +99,9 @@ float LanguageModelBase::wordsScore(
     State state = _state;
     State outState;
     std::vector<WordNode> nodes;
+#ifdef MIO_ENABLE_SMART_LEARNING
     nodes.reserve(words.size());
+#endif
     for (auto word : words) {
         auto idx = index(word);
         nodes.emplace_back(word, idx);

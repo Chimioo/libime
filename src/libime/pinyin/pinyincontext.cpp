@@ -5,18 +5,24 @@
  */
 #include "pinyincontext.h"
 #include <algorithm>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <array>
+#endif
 #include <cassert>
 #include <cstddef>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <cmath>
 #include <deque>
+#endif
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <list>
 #include <memory>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <optional>
 #include <ranges>
+#endif
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -41,17 +47,22 @@
 #include "libime/core/segmentgraph.h"
 #include "libime/core/userlanguagemodel.h"
 #include "libime/pinyin/constants.h"
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include "pinyincorrectionprofile.h"
+#endif
 #include "pinyindecoder.h"
 #include "pinyindecoder_p.h"
 #include "pinyinencoder.h"
 #include "pinyinime.h"
 #include "pinyinmatchstate.h"
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include "pinyinpersonalprofile.h"
 #include "pinyinsyllablefst.h"
+#endif
 
 namespace libime {
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 namespace {
 
 std::vector<PinyinCorrectionOp>
@@ -168,6 +179,7 @@ bool isFullSpan(const SegmentGraphNode * /*bos*/, size_t fullEnd,
 
 } // namespace
 
+#endif
 namespace {
 enum class LearnWordResult {
     Normal,  /// word is consisted all from regular word from dict.
@@ -179,8 +191,10 @@ enum class SelectedPinyinType {
     Normal,
     Custom,
     Separator,
+#ifdef MIO_ENABLE_SMART_LEARNING
     PersonalPhrase,
     ScopedRecall,
+#endif
 };
 
 // Get encoded full pinyin.
@@ -242,26 +256,46 @@ CandidateDedupByPinyin candidateDedupByPinyin(const SentenceResult &candidate) {
 
 struct CandidateDedupBySelectRange {
     std::string text_;
+#ifdef MIO_ENABLE_SMART_LEARNING
     size_t end_ = 0;
+#else
+    std::string end_;
+#endif
 
     bool operator==(const CandidateDedupBySelectRange &other) const {
+#ifdef MIO_ENABLE_SMART_LEARNING
         return end_ == other.end_ && text_ == other.text_;
+#else
+        return text_ == other.text_ && end_ == other.end_;
+#endif
     }
 };
 
 struct CandidateDedupBySelectRangeHash {
     size_t operator()(const CandidateDedupBySelectRange &key) const {
         size_t seed = std::hash<std::string>()(key.text_);
+#ifdef MIO_ENABLE_SMART_LEARNING
         boost::hash_combine(seed, key.end_);
+#else
+        boost::hash_combine(seed, std::hash<std::string>()(key.end_));
+#endif
         return seed;
     }
 };
 
 CandidateDedupBySelectRange
+#ifdef MIO_ENABLE_SMART_LEARNING
 candidateDedupBySelectRange(const SentenceResult &candidate,
                             size_t endOverride = 0) {
+#else
+candidateDedupBySelectRange(const SentenceResult &candidate) {
+#endif
     return {.text_ = candidate.toString(),
+#ifdef MIO_ENABLE_SMART_LEARNING
             .end_ = endOverride > 0 ? endOverride : candidateSelectTo(candidate)};
+#else
+            .end_ = std::to_string(candidateSelectTo(candidate))};
+#endif
 }
 
 bool hasCorrection(const SentenceResult &candidate) {
@@ -281,14 +315,18 @@ public:
     std::vector<std::vector<SelectedPinyin>> selected_;
 
     bool sp_ = false;
+#ifdef MIO_ENABLE_SMART_LEARNING
     bool sensitiveField_ = false;
+#endif
     int maxSentenceLength_ = -1;
     PinyinIME *ime_;
     SegmentGraph segs_;
     Lattice lattice_;
     PinyinMatchState matchState_;
     std::vector<SentenceResult> candidates_;
+#ifdef MIO_ENABLE_SMART_LEARNING
     std::vector<float> cachedCandidatePersonalScores_;
+#endif
     std::unordered_set<std::string> candidatesSet_;
     mutable bool candidatesToCursorNeedUpdate_ = true;
     mutable std::vector<SentenceResult> candidatesToCursor_;
@@ -296,6 +334,7 @@ public:
     std::vector<fcitx::ScopedConnection> conn_;
     std::list<PinyinWordNode> contextWords_;
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     struct PendingPersonalObs {
         std::vector<PinyinCorrectionOp> confirmedOps;
         std::vector<PinyinCorrectionOp> rejectedOps;
@@ -396,6 +435,7 @@ public:
         return std::span<const PinyinTapHint>(tapHints_).subspan(offset);
     }
 
+#endif
     size_t alignCursorToNextSegment() const {
         FCITX_Q();
         auto currentCursor = q->cursor();
@@ -421,11 +461,14 @@ public:
 
     void clearCandidates() {
         candidates_.clear();
+#ifdef MIO_ENABLE_SMART_LEARNING
         cachedCandidatePersonalScores_.clear();
+#endif
         candidatesToCursor_.clear();
         candidatesToCursorNeedUpdate_ = false;
         candidatesSet_.clear();
         candidatesToCursorSet_.clear();
+#ifdef MIO_ENABLE_SMART_LEARNING
         livingNodes_.clear();
         auxLattices_.clear();
         auxGraphs_.clear();
@@ -433,6 +476,7 @@ public:
         auxFullSpanEnd_.clear();
         auxJianpinNodes_.clear();
         displaySnapshot_ = {};
+#endif
     }
 
     void updateCandidatesToCursor() const {
@@ -476,6 +520,7 @@ public:
         }
         for (const auto &candidate : candidates_) {
             const auto &sentence = candidate.sentence();
+#ifdef MIO_ENABLE_SMART_LEARNING
             if (sentence.empty()) {
                 continue;
             }
@@ -483,16 +528,25 @@ public:
                 effectiveCandidateEnd(candidate) + start > currentCursor) {
                 continue;
             }
+#endif
             if (sentence.size() == 1) {
+#ifdef MIO_ENABLE_SMART_LEARNING
                 if (effectiveCandidateEnd(candidate) + start > currentCursor) {
+#else
+                if (candidateSelectTo(candidate) + start > currentCursor) {
+#endif
                     continue;
                 }
                 insertCandidate(candidate);
             } else if (sentence.size() > 1) {
                 auto newSentence = sentence;
                 while (!newSentence.empty() &&
+#ifdef MIO_ENABLE_SMART_LEARNING
                        newSentence.back()->to()->index() + start >
                            currentCursor) {
+#else
+                       candidateSelectTo(candidate) + start > currentCursor) {
+#endif
                     newSentence.pop_back();
                 }
                 if (!newSentence.empty()) {
@@ -536,6 +590,7 @@ public:
             }
         }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
         if (!q->selected()) {
             // Reset incremental lattice & match paths so remaining syllables
             // always decode conditioned on the newly selected prefix state.
@@ -543,11 +598,13 @@ public:
             matchState_.clearPaths();
             segs_ = SegmentGraph();
         }
+#endif
         q->update();
     }
 
     void select(const SentenceResult &sentence) {
         FCITX_Q();
+#ifdef MIO_ENABLE_SMART_LEARNING
         PendingPersonalObs obs;
         const bool collectCorr = ime_->adaptiveCorrectionLearning();
         const bool collectCand = ime_->adaptiveCandidateLearning();
@@ -843,11 +900,17 @@ public:
                 }
             }
         }
+#endif
         auto offset = q->selectedLength();
+#ifdef MIO_ENABLE_SMART_LEARNING
         const size_t totalEffEnd = effectiveCandidateEnd(sentence);
         pendingObs_.push_back(std::move(obs));
         selectHelper([offset, totalEffEnd, &sentence,
+#else
+        selectHelper([offset, &sentence,
+#endif
                       this](std::vector<SelectedPinyin> &selection) {
+#ifdef MIO_ENABLE_SMART_LEARNING
             const size_t nNodes = sentence.sentence().size();
             for (size_t idx = 0; idx < nNodes; ++idx) {
                 const auto &p = sentence.sentence()[idx];
@@ -855,8 +918,15 @@ public:
                     (idx + 1 == nNodes)
                         ? totalEffEnd
                         : std::min(p->to()->index(), totalEffEnd);
+#else
+            for (const auto &p : sentence.sentence()) {
+#endif
                 selection.emplace_back(
+#ifdef MIO_ENABLE_SMART_LEARNING
                     offset + nodeEnd,
+#else
+                    offset + p->to()->index(),
+#endif
                     PinyinWordNode{
                         {p->word(), p->as<PinyinLatticeNode>().encodedPinyin()},
                         ime_->model()->index(p->word())},
@@ -867,36 +937,67 @@ public:
     }
 
     void selectCustom(size_t inputLength, std::string_view segment,
+#ifdef MIO_ENABLE_SMART_LEARNING
                       std::string_view encodedPinyin,
                       SelectedPinyinType type = SelectedPinyinType::Custom) {
+#else
+                      std::string_view encodedPinyin) {
+#endif
         FCITX_Q();
+#ifdef MIO_ENABLE_SMART_LEARNING
         pendingObs_.emplace_back();
+#endif
         auto offset = q->selectedLength();
         selectHelper([this, offset, &segment, inputLength,
+#ifdef MIO_ENABLE_SMART_LEARNING
                       &encodedPinyin, type](std::vector<SelectedPinyin> &selection) {
+#else
+                      &encodedPinyin](std::vector<SelectedPinyin> &selection) {
+#endif
             auto index = ime_->model()->index(segment);
             selection.emplace_back(
                 offset + inputLength,
                 PinyinWordNode{{segment, encodedPinyin}, index},
+#ifdef MIO_ENABLE_SMART_LEARNING
                 type);
+#else
+                SelectedPinyinType::Custom);
+#endif
         });
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     std::tuple<LearnWordResult, std::string, std::string, std::string>
     learnWord() {
+#else
+    std::tuple<LearnWordResult, std::string> learnWord() {
+#endif
         std::string ss;
         std::string pinyin;
         if (selected_.empty()) {
+#ifdef MIO_ENABLE_SMART_LEARNING
             return {LearnWordResult::Ignored, "", "", ""};
+#else
+            return {LearnWordResult::Ignored, ""};
+#endif
         }
         // don't learn existing word.
+#ifdef MIO_ENABLE_SMART_LEARNING
         if (selected_.size() == 1 && selected_[0].size() == 1 &&
             selected_[0][0].type_ != SelectedPinyinType::PersonalPhrase) {
             return {LearnWordResult::Ignored, "", "", ""};
+#else
+        if (selected_.size() == 1 && selected_[0].size() == 1) {
+            return {LearnWordResult::Ignored, ""};
+#endif
         }
         // Validate the learning word.
+#ifdef MIO_ENABLE_SMART_LEARNING
         // Allow 2..6 syllables for composite phrases (routed via L3 Staging),
         // or all-single / custom selections.
+#else
+        // All single || custom || length <= 4
+#endif
         bool hasCustom = false;
         size_t totalPinyinLength = 0;
         bool isAllSingleWord = true;
@@ -916,12 +1017,28 @@ public:
                 // We can't learn non pinyin word.
                 if (item.encodedPinyin().empty() ||
                     item.encodedPinyin().size() % 2 != 0) {
+#ifdef MIO_ENABLE_SMART_LEARNING
                     return {LearnWordResult::Ignored, "", "", ""};
+#else
+                    return {LearnWordResult::Ignored, ""};
+#endif
                 }
                 totalPinyinLength += item.encodedPinyin().size() / 2;
             }
         }
 
+#ifndef MIO_ENABLE_SMART_LEARNING
+        FCITX_Q();
+        if (!hasCustom) {
+            if ((!isAllSingleWord && totalPinyinLength > 4)) {
+                return {LearnWordResult::Ignored, ""};
+            }
+            if (ime_->model()->containsNonUnigram(q->selectedWords())) {
+                return {LearnWordResult::Ignored, ""};
+            }
+        }
+
+#endif
         for (auto &s : selected_) {
             for (auto &item : s) {
                 if (item.type_ == SelectedPinyinType::Separator) {
@@ -937,6 +1054,7 @@ public:
             }
         }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
         FCITX_Q();
         const bool isMultiSelection = (selected_.size() >= 2);
         const bool isStagedPhrase =
@@ -952,8 +1070,10 @@ public:
             }
         }
 
+#endif
         if (auto opt = ime_->dict()->lookupWord(PinyinDictionary::UserDict,
                                                 pinyin, ss)) {
+#ifdef MIO_ENABLE_SMART_LEARNING
             return {LearnWordResult::Ignored, "", "", ""};
         }
 
@@ -978,6 +1098,9 @@ public:
             if (!shouldPromote) {
                 return {LearnWordResult::Ignored, "", pinyin, ss};
             }
+#else
+            return {LearnWordResult::Ignored, ""};
+#endif
         }
 
         ime_->dict()->addWord(PinyinDictionary::UserDict, pinyin, ss,
@@ -987,8 +1110,12 @@ public:
             pinyin, PinyinFuzzyFlag::VE_UE);
 
         return {hasCustom ? LearnWordResult::Custom : LearnWordResult::Normal,
+#ifdef MIO_ENABLE_SMART_LEARNING
                 std::string(encodedPinyin.data(), encodedPinyin.size()),
                 pinyin, ss};
+#else
+                std::string(encodedPinyin.data(), encodedPinyin.size())};
+#endif
     }
 };
 
@@ -1018,6 +1145,7 @@ PinyinContext::PinyinContext(PinyinIME *ime)
       d_ptr(std::make_unique<PinyinContextPrivate>(this, ime)) {
     FCITX_D();
     d->conn_.emplace_back(
+#ifdef MIO_ENABLE_SMART_LEARNING
         ime->connect<PinyinIME::optionChanged>([this]() {
             FCITX_D();
             clear();
@@ -1025,6 +1153,9 @@ PinyinContext::PinyinContext(PinyinIME *ime)
             // layout, fuzzy flags or shuangpin mapping invalidates them too.
             d->matchState_.clear();
         }));
+#else
+        ime->connect<PinyinIME::optionChanged>([this]() { clear(); }));
+#endif
     d->conn_.emplace_back(
         ime->dict()->connect<PinyinDictionary::dictionaryChanged>(
             [this](size_t) {
@@ -1046,6 +1177,7 @@ bool PinyinContext::useShuangpin() const {
     return d->sp_;
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 void PinyinContext::setSensitiveField(bool sensitive) {
     FCITX_D();
     if (d->sensitiveField_ != sensitive) {
@@ -1070,6 +1202,7 @@ void PinyinContext::clearBacktrackState() {
     d->backtracking_ = false;
 }
 
+#endif
 void PinyinContext::setMaxSentenceLength(int length) {
     FCITX_D();
     d->maxSentenceLength_ = length;
@@ -1083,6 +1216,7 @@ int PinyinContext::maxSentenceLength() const {
 
 bool PinyinContext::typeImpl(const char *s, size_t length) {
     FCITX_D();
+#ifdef MIO_ENABLE_SMART_LEARNING
     // Hard byte-length cap to prevent unbounded input growth (e.g. long
     // non-pinyin/ASCII runs where candidates_ is empty or bulk paste) from
     // stalling the decoder or exhausting memory.
@@ -1094,6 +1228,7 @@ bool PinyinContext::typeImpl(const char *s, size_t length) {
     if (size() + length > maxInputBytes) {
         return false;
     }
+#endif
     if (d->maxSentenceLength_ > 0 && !d->candidates_.empty()) {
         auto size = 0;
         for (const auto &s : d->candidates_[0].sentence()) {
@@ -1107,13 +1242,18 @@ bool PinyinContext::typeImpl(const char *s, size_t length) {
         }
     }
     auto changed = cancelTill(cursor());
+#ifdef MIO_ENABLE_SMART_LEARNING
     const size_t prevSize = size();
     const size_t insertPos = std::min(cursor(), d->tapHints_.size());
+#endif
     changed = InputBuffer::typeImpl(s, length) || changed;
+#ifdef MIO_ENABLE_SMART_LEARNING
     const auto hintToInsert =
         (d->queuedTapHint_ && length == 1) ? *d->queuedTapHint_ : PinyinTapHint{};
     d->queuedTapHint_.reset();
+#endif
     if (changed) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         if (size() == prevSize + length && length > 0) {
             d->tapHints_.insert(d->tapHints_.begin() + insertPos, length,
                                 hintToInsert);
@@ -1134,6 +1274,7 @@ bool PinyinContext::typeImpl(const char *s, size_t length) {
                 clearBacktrackState();
             }
         }
+#endif
         update();
     }
     return changed;
@@ -1144,6 +1285,7 @@ void PinyinContext::erase(size_t from, size_t to) {
         return;
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     FCITX_D();
     const size_t curSelLen = selectedLength();
     const size_t totalLen = size();
@@ -1173,29 +1315,43 @@ void PinyinContext::erase(size_t from, size_t to) {
         d->backtracking_ = true;
     }
 
+#endif
     // check if erase everything
     if (from == 0 && to >= size()) {
+#ifndef MIO_ENABLE_SMART_LEARNING
+        FCITX_D();
+#endif
         d->clearCandidates();
         d->selected_.clear();
+#ifdef MIO_ENABLE_SMART_LEARNING
         d->pendingObs_.clear();
         d->tapHints_.clear();
         d->queuedTapHint_.reset();
+#endif
         d->lattice_.clear();
+#ifdef MIO_ENABLE_SMART_LEARNING
         d->matchState_.clearPaths();
+#else
+        d->matchState_.clear();
+#endif
         d->segs_ = SegmentGraph();
     } else {
         cancelTill(from);
+#ifdef MIO_ENABLE_SMART_LEARNING
         const size_t cFrom = std::min(from, d->tapHints_.size());
         const size_t cTo = std::min(to, d->tapHints_.size());
         if (cFrom < cTo) {
             d->tapHints_.erase(d->tapHints_.begin() + cFrom,
                                d->tapHints_.begin() + cTo);
         }
+#endif
     }
     InputBuffer::erase(from, to);
+#ifdef MIO_ENABLE_SMART_LEARNING
     if (d->tapHints_.size() != size()) {
         d->tapHints_.resize(size());
     }
+#endif
 
     if (!empty()) {
         update();
@@ -1225,6 +1381,7 @@ int PinyinContext::pinyinBeforeCursor() const {
     }
     c -= len;
     if (!d->candidates_.empty()) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         const auto &topCand = d->candidates_[0];
         const bool isRemappedOrSwapAux =
             !topCand.sentence().empty() &&
@@ -1238,6 +1395,9 @@ int PinyinContext::pinyinBeforeCursor() const {
             return c > 0 ? static_cast<int>(len) : -1;
         }
         for (const auto &s : topCand.sentence()) {
+#else
+        for (const auto &s : d->candidates_[0].sentence()) {
+#endif
             for (auto iter = s->path().begin(),
                       end = std::prev(s->path().end());
                  iter < end; iter++) {
@@ -1261,6 +1421,7 @@ int PinyinContext::pinyinAfterCursor() const {
     }
     c -= len;
     if (!d->candidates_.empty()) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         const auto &topCand = d->candidates_[0];
         const bool isRemappedOrSwapAux =
             !topCand.sentence().empty() &&
@@ -1274,6 +1435,9 @@ int PinyinContext::pinyinAfterCursor() const {
             return (len + c < size()) ? static_cast<int>(size()) : -1;
         }
         for (const auto &s : topCand.sentence()) {
+#else
+        for (const auto &s : d->candidates_[0].sentence()) {
+#endif
             for (auto iter = s->path().begin(),
                       end = std::prev(s->path().end());
                  iter < end; iter++) {
@@ -1333,7 +1497,11 @@ void PinyinContext::selectCandidatesToCursor(size_t idx) {
 void PinyinContext::selectCustom(size_t inputLength, std::string_view segment,
                                  std::string_view encodedPinyin) {
     FCITX_D();
+#ifdef MIO_ENABLE_SMART_LEARNING
     if (inputLength == 0 || selectedLength() + inputLength > size()) {
+#else
+    if (inputLength == 0 && selectedLength() + inputLength > size()) {
+#endif
         throw std::out_of_range("Invalid input length");
     }
     if (encodedPinyin.size() % 2 != 0) {
@@ -1342,6 +1510,7 @@ void PinyinContext::selectCustom(size_t inputLength, std::string_view segment,
     d->selectCustom(inputLength, segment, encodedPinyin);
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 void PinyinContext::selectPersonalPhrase(size_t inputLength, std::string_view word,
                                          std::string_view encodedPinyin, bool scoped) {
     FCITX_D();
@@ -1377,6 +1546,7 @@ void PinyinContext::selectPersonalPhrase(size_t inputLength, std::string_view wo
     }
 }
 
+#endif
 bool PinyinContext::cancelTill(size_t pos) {
     bool cancelled = false;
     while (selectedLength() > pos) {
@@ -1390,6 +1560,7 @@ void PinyinContext::cancel() {
     FCITX_D();
     if (!d->selected_.empty()) {
         d->selected_.pop_back();
+#ifdef MIO_ENABLE_SMART_LEARNING
         if (d->pendingObs_.size() > d->selected_.size()) {
             d->pendingObs_.pop_back();
         }
@@ -1398,12 +1569,17 @@ void PinyinContext::cancel() {
             d->backtrackStartOffset_ = 0;
             d->backtracking_ = false;
         }
+#endif
 
         // There is no point to reuse any existing matching state.
         // For example, cancel from (tao zi) tao zi to  tao zi tao zi.
         // Even if they share the same prefix, the start state won't be same.
         d->lattice_.clear();
+#ifdef MIO_ENABLE_SMART_LEARNING
         d->matchState_.clearPaths();
+#else
+        d->matchState_.clear();
+#endif
         d->segs_ = SegmentGraph();
     }
     update();
@@ -1433,7 +1609,9 @@ State PinyinContext::state() const {
 
 void PinyinContext::update() {
     FCITX_D();
+#ifdef MIO_ENABLE_SMART_LEARNING
     d->displaySnapshot_ = {};
+#endif
     if (empty()) {
         clear();
         return;
@@ -1442,6 +1620,7 @@ void PinyinContext::update() {
     if (selected()) {
         d->clearCandidates();
     } else {
+#ifdef MIO_ENABLE_SMART_LEARNING
         const auto &personalForUpdate = d->ime_->personalProfile();
         const std::string leadingPrevWord = d->currentLeadingPrevWord();
         const auto scoringBatch = personalForUpdate.beginScoringBatch(
@@ -1458,11 +1637,13 @@ void PinyinContext::update() {
             d->lastLeadingPrevWord_ = leadingPrevWord;
         }
 
+#endif
         size_t start = 0;
         State state = this->state();
         if (!d->selected_.empty()) {
             start = d->selected_.back().back().offset_;
         }
+#ifdef MIO_ENABLE_SMART_LEARNING
         const auto corrProf = d->ime_->correctionProfile();
         const bool hasSmartFlags = d->ime_->fuzzyFlags().testAny(PinyinFuzzyFlags{
             PinyinFuzzyFlag::Correction,
@@ -1476,13 +1657,17 @@ void PinyinContext::update() {
         const bool useSmartFst =
             !d->sp_ && corrProf && corrProf->isSmart() && hasSmartFlags;
 
+#endif
         SegmentGraph newGraph;
+#ifdef MIO_ENABLE_SMART_LEARNING
         PhoneticEdgeArcMap newArcs;
         const bool hadSmartArcs = !d->matchState_.phoneticArcs().empty();
         const bool allowPersonalRead = !d->sensitiveField_;
+#endif
         if (auto spProfile = d->matchState_.shuangpinProfile()) {
             newGraph = PinyinEncoder::parseUserShuangpin(
                 userInput().substr(start), *spProfile, d->ime_->fuzzyFlags());
+#ifdef MIO_ENABLE_SMART_LEARNING
         } else if (useSmartFst) {
             newGraph = buildSmartPhoneticGraph(
                 userInput().substr(start), corrProf.get(),
@@ -1490,13 +1675,19 @@ void PinyinContext::update() {
                 allowPersonalRead ? &d->ime_->personalProfile() : nullptr,
                 allowPersonalRead && d->ime_->adaptiveCorrectionLearning(),
                 &newArcs);
+#endif
         } else {
             newGraph = PinyinEncoder::parseUserPinyin(
+#ifdef MIO_ENABLE_SMART_LEARNING
                 userInput().substr(start), corrProf.get(),
                 d->ime_->fuzzyFlags(), d->activeTapHintsSub(start),
                 (allowPersonalRead && d->ime_->adaptiveCorrectionLearning())
                     ? &d->ime_->personalProfile()
                     : nullptr);
+#else
+                userInput().substr(start), d->ime_->correctionProfile().get(),
+                d->ime_->fuzzyFlags());
+#endif
         }
         d->segs_.merge(
             newGraph,
@@ -1506,6 +1697,7 @@ void PinyinContext::update() {
             });
         auto &graph = d->segs_;
 
+#ifdef MIO_ENABLE_SMART_LEARNING
         // Maintain 100% incremental cache soundness when surviving prefix
         // edges change their FST arc sets (e.g. single-syllable -> multi-syllable
         // transition or broken-span status update).
@@ -1576,6 +1768,12 @@ void PinyinContext::update() {
                                    effectiveMaxDistance, d->ime_->minPath(),
                                    effectiveBeamSize, effectiveFrameSize,
                                    &d->matchState_);
+#else
+        d->ime_->decoder()->decode(d->lattice_, d->segs_, d->ime_->nbest(),
+                                   state, d->ime_->maxDistance(),
+                                   d->ime_->minPath(), d->ime_->beamSize(),
+                                   d->ime_->frameSize(), &d->matchState_);
+#endif
 
         d->clearCandidates();
 
@@ -1585,6 +1783,7 @@ void PinyinContext::update() {
         }
 
         const auto *bos = &graph.start();
+#ifdef MIO_ENABLE_SMART_LEARNING
         const size_t fullEndSpan = graph.size();
 
         // Tier 0: Active Backtrack Injection — when raw input matches a
@@ -1654,8 +1853,36 @@ void PinyinContext::update() {
                         if (!keptBt) {
                             d->auxLattices_.pop_back();
                             d->auxGraphs_.pop_back();
+#else
+
+        auto beginSize = d->candidates_.size();
+        for (size_t i = graph.size(); i > 0; i--) {
+            float min = 0;
+            float max = -std::numeric_limits<float>::max();
+            auto distancePenalty = d->ime_->model()->unknownPenalty() /
+                                   PINYIN_DISTANCE_PENALTY_FACTOR;
+
+            // Enumerate over all the lattice node, if from == bos, this is
+            // a dictionary word match.
+            // Add all words that does not contain pinyin correction.
+            for (const auto &graphNode : graph.nodes(i)) {
+                auto distance = graph.distanceToEnd(graphNode);
+                auto adjust = static_cast<float>(distance) * distancePenalty;
+                for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
+                    if (latticeNode.from() == bos &&
+                        !static_cast<const PinyinLatticeNode &>(latticeNode)
+                             .isCorrection()) {
+                        if (!d->ime_->model()->isNodeUnknown(latticeNode)) {
+                            min = std::min(latticeNode.score(), min);
+                            max = std::max(latticeNode.score(), max);
+#endif
                         }
+#ifndef MIO_ENABLE_SMART_LEARNING
+                        d->candidates_.push_back(
+                            latticeNode.toSentenceResult(adjust));
+#endif
                     }
+#ifdef MIO_ENABLE_SMART_LEARNING
                 } else if (btRaw.size() >= 5) {
                     // Tier 0a: Sub-word Backtrack Rescue (prefix/mid/suffix)
                     // e.g. learned "womne" -> "women" rescues "womnequ" -> "我们去".
@@ -1715,12 +1942,36 @@ void PinyinContext::update() {
                                 d->auxLattices_.pop_back();
                                 d->auxGraphs_.pop_back();
                             }
+#else
+                }
+            }
+
+            // Filter correction word based on score
+            for (const auto &graphNode : graph.nodes(i)) {
+                auto distance = graph.distanceToEnd(graphNode);
+                auto adjust = static_cast<float>(distance) * distancePenalty;
+                for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
+                    if (latticeNode.from() == bos &&
+                        static_cast<const PinyinLatticeNode &>(latticeNode)
+                            .isCorrection()) {
+                        if ((latticeNode.score() > min &&
+                             latticeNode.score() + d->ime_->maxDistance() >
+                                 max) ||
+                            static_cast<const PinyinLatticeNode &>(latticeNode)
+                                    .encodedPinyin()
+                                    .size() <= 2) {
+                            d->candidates_.push_back(
+                                latticeNode.toSentenceResult(adjust));
+#endif
                         }
                     }
                 }
             }
+#ifdef MIO_ENABLE_SMART_LEARNING
         }
+#endif
 
+#ifdef MIO_ENABLE_SMART_LEARNING
         // Tier 0b: Proactive Zero-Shot Jianpin Synthesis — when typing 2..5
         // lowercase initials that are NOT a complete single Mandarin syllable
         // (so exact syllables like "ni", "wo", "wang" are NEVER hijacked),
@@ -1919,18 +2170,33 @@ void PinyinContext::update() {
                 auto adjust = static_cast<float>(distance) * distancePenalty;
                 for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
                     if (latticeNode.from() == bos &&
+#else
+            // This part is the phrase that's constructable from lattice.
+            for (const auto &graphNode : graph.nodes(i)) {
+                auto distance = graph.distanceToEnd(graphNode);
+                auto adjust = static_cast<float>(distance) * distancePenalty;
+                for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
+                    if (latticeNode.from() != bos &&
+                        latticeNode.score() > min &&
+                        latticeNode.score() + d->ime_->maxDistance() > max &&
+#endif
                         !static_cast<const PinyinLatticeNode &>(latticeNode)
+#ifdef MIO_ENABLE_SMART_LEARNING
                              .isCorrection()) {
                         if (!d->ime_->model()->isNodeUnknown(latticeNode)) {
                             hasExactWord = true;
                             min = std::min(latticeNode.score(), min);
                             max = std::max(latticeNode.score(), max);
                         }
+#else
+                             .anyCorrectionOnPath()) {
+#endif
                         d->candidates_.push_back(
                             latticeNode.toSentenceResult(adjust));
                     }
                 }
             }
+#ifdef MIO_ENABLE_SMART_LEARNING
 
             // Filter correction word based on score and single-syllable cap.
             // Never pollute a valid partial-span exact prefix (e.g. "fou" in
@@ -2286,7 +2552,9 @@ void PinyinContext::update() {
                     c.setScore(std::max(c.score(), anchor + offset));
                 }
             }
+#endif
         }
+#ifdef MIO_ENABLE_SMART_LEARNING
         struct RankedCandidate {
             SentenceResult cand;
             bool fromNBest = false;
@@ -2751,12 +3019,21 @@ void PinyinContext::update() {
             rankedPersonalScores.push_back(rc.personalScore);
         }
 
+#else
+        std::sort(d->candidates_.begin() + beginSize, d->candidates_.end(),
+                  std::greater<>());
+#endif
         {
             size_t index = 0;
+#ifdef MIO_ENABLE_SMART_LEARNING
             size_t exactWordCount = 0;
             size_t corrWordCount = 0;
             size_t totalCorrCount = 0;
+#else
+            size_t count = 0;
+#endif
             const auto limit = d->ime_->wordCandidateLimit();
+#ifdef MIO_ENABLE_SMART_LEARNING
             const size_t corrBudget =
                 (limit > 0 && hasExactFullSpan)
                     ? std::max<size_t>(1, std::min<size_t>(3, limit / 4))
@@ -2764,20 +3041,26 @@ void PinyinContext::update() {
             const size_t totalCorrCap =
                 hasTrueExact ? (limit > 0 ? std::max<size_t>(2, corrBudget) : 4)
                              : std::numeric_limits<size_t>::max();
+#endif
             std::unordered_set<CandidateDedupByPinyin,
                                CandidateDedupByPinyinHash>
                 duplicateByPinyin;
             std::unordered_set<CandidateDedupBySelectRange,
                                CandidateDedupBySelectRangeHash>
                 duplicateByRange;
+#ifdef MIO_ENABLE_SMART_LEARNING
             size_t protectedRecallCount = 0;
             constexpr size_t kProtectedRecallQuota = 4;
+#endif
             auto &candidatesSet = d->candidatesSet_;
             candidatesSet.clear();
+#ifdef MIO_ENABLE_SMART_LEARNING
             std::vector<float> keptPersonalScores;
             keptPersonalScores.reserve(rankedPersonalScores.size());
+#endif
             std::erase_if(
                 d->candidates_,
+#ifdef MIO_ENABLE_SMART_LEARNING
                 [d, &candidatesSet, &duplicateByPinyin, &duplicateByRange,
                  &index, &exactWordCount, &corrWordCount, &totalCorrCount,
                  &protectedRecallCount, &candFromNBest, &rankedPersonalScores,
@@ -2786,16 +3069,28 @@ void PinyinContext::update() {
                  totalCorrCap](const SentenceResult &candidate) {
                     const size_t curIdx = index++;
                     const bool fromNBest = candFromNBest[curIdx];
+#else
+                [&candidatesSet, &duplicateByPinyin, &duplicateByRange, &index,
+                 &count, beginSize, limit](const SentenceResult &candidate) {
+                    bool beforeBeginSize = index++ < beginSize;
+#endif
                     auto byPinyin = candidateDedupByPinyin(candidate);
                     if (duplicateByPinyin.contains(byPinyin)) {
                         return true;
                     }
+#ifdef MIO_ENABLE_SMART_LEARNING
                     auto byRange = candidateDedupBySelectRange(
                         candidate, d->effectiveCandidateEnd(candidate));
                     const bool isCorr = isCandCorrection(candidate);
                     if (duplicateByRange.contains(byRange) && isCorr) {
+#else
+                    auto byRange = candidateDedupBySelectRange(candidate);
+                    if (duplicateByRange.contains(byRange) &&
+                        hasCorrection(candidate)) {
+#endif
                         return true;
                     }
+#ifdef MIO_ENABLE_SMART_LEARNING
                     const bool strongPers =
                         isCorr ? hasStrongPersonalPref(candidate) : false;
 
@@ -2809,8 +3104,13 @@ void PinyinContext::update() {
                             return true;
                         }
                     }
+#endif
 
+#ifdef MIO_ENABLE_SMART_LEARNING
                     if (!fromNBest && limit) {
+#else
+                    if (!beforeBeginSize && limit) {
+#endif
                         const bool isSinglePinyinWord =
                             candidate.sentence().size() == 1 &&
                             candidate.sentence()
@@ -2819,6 +3119,7 @@ void PinyinContext::update() {
                                     .encodedPinyin()
                                     .size() == 2;
                         if (!isSinglePinyinWord) {
+#ifdef MIO_ENABLE_SMART_LEARNING
                             const bool sp =
                                 isCorr ? strongPers
                                        : hasStrongPersonalPref(candidate);
@@ -2844,20 +3145,33 @@ void PinyinContext::update() {
                                 }
                             } else {
                                 exactWordCount++;
+#else
+                            if (count >= limit) {
+                                return true;
+#endif
                             }
+#ifndef MIO_ENABLE_SMART_LEARNING
+                            count++;
+#endif
                         }
                     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
                     if (isCorr) {
                         totalCorrCount++;
                     }
+#endif
                     candidatesSet.insert(byPinyin.text_);
                     duplicateByPinyin.insert(std::move(byPinyin));
                     duplicateByRange.insert(std::move(byRange));
+#ifdef MIO_ENABLE_SMART_LEARNING
                     keptPersonalScores.push_back(rankedPersonalScores[curIdx]);
+#endif
                     return false;
                 });
+#ifdef MIO_ENABLE_SMART_LEARNING
             d->cachedCandidatePersonalScores_ = std::move(keptPersonalScores);
+#endif
         }
 
         d->candidatesToCursorNeedUpdate_ = true;
@@ -2927,6 +3241,7 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
     auto resultSize = ss.size();
 
     if (!d->candidates_.empty()) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         const auto &topCand = d->candidates_[0];
         const bool isRemappedAux =
             !topCand.sentence().empty() &&
@@ -2949,7 +3264,20 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
                         op.type == PinyinCorrectionOpType::Swap) {
                         return true;
                     }
+#else
+        bool first = true;
+        for (const auto &node : d->candidates_[0].sentence()) {
+            for (auto iter = node->path().begin(),
+                      end = std::prev(node->path().end());
+                 iter < end; iter++) {
+                if (!first) {
+                    ss += " ";
+                    resultSize += 1;
+                } else {
+                    first = false;
+#endif
                 }
+#ifdef MIO_ENABLE_SMART_LEARNING
                 return false;
             });
         if (isRemappedAux || isAuxSwap || hasStructuralOp) {
@@ -3033,21 +3361,90 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
                                         }
                                         found = true;
                                         break;
+#else
+                auto from = (*iter)->index();
+                auto to = (*std::next(iter))->index();
+                size_t cursorInPinyin = c - from - len;
+                const size_t startPivot = resultSize;
+                auto pinyin = d->segs_.segment(from, to);
+                MatchedPinyinSyllables syls;
+                if (mode == PinyinPreeditMode::Pinyin) {
+                    // The reason that we don't use fuzzy flag from option is
+                    // that we'd like to keep the preedit as is. Otherwise,
+                    // "qign" would be displayed as "qing", which would be
+                    // confusing to user about what is actually being typed.
+                    syls = useShuangpin()
+                               ? PinyinEncoder::shuangpinToSyllables(
+                                     pinyin, *ime()->shuangpinProfile(),
+                                     PinyinFuzzyFlag::None)
+                               : PinyinEncoder::stringToSyllables(
+                                     pinyin, PinyinFuzzyFlag::None);
+                }
+                std::string actualPinyin;
+                if (!syls.empty() && !syls.front().second.empty()) {
+                    std::string_view candidatePinyin =
+                        node->as<PinyinLatticeNode>().encodedPinyin();
+                    auto nthPinyin = std::distance(node->path().begin(), iter);
+                    PinyinInitial bestInitial = syls[0].first;
+                    PinyinFinal bestFinal = syls[0].second[0].first;
+
+                    // Try to match the candidate syllables from all possible
+                    // none-fuzzy possible syls.
+                    if (static_cast<size_t>((nthPinyin * 2) + 2) <=
+                        candidatePinyin.size()) {
+                        auto candidateInitial = static_cast<PinyinInitial>(
+                            candidatePinyin[nthPinyin * 2]);
+                        auto candidateFinal = static_cast<PinyinFinal>(
+                            candidatePinyin[(nthPinyin * 2) + 1]);
+
+                        bool found = false;
+                        for (const auto &initial : syls) {
+                            for (const auto &[final, fuzzy] : initial.second) {
+                                if (fuzzy) {
+                                    continue;
+                                }
+                                if (candidateInitial == initial.first &&
+                                    (final == PinyinFinal::Invalid ||
+                                     candidateFinal == final)) {
+                                    bestInitial = initial.first;
+                                    if (final != PinyinFinal::Invalid) {
+                                        bestFinal = final;
+#endif
                                     }
+#ifdef MIO_ENABLE_SMART_LEARNING
                                 }
                                 if (found) {
+#else
+                                    found = true;
+#endif
                                     break;
                                 }
                             }
+#ifndef MIO_ENABLE_SMART_LEARNING
+                            if (found) {
+                                break;
+                            }
+#endif
                         }
+#ifndef MIO_ENABLE_SMART_LEARNING
+                    }
+#endif
 
+#ifdef MIO_ENABLE_SMART_LEARNING
                         actualPinyin =
                             PinyinEncoder::initialFinalToPinyinString(
                                 bestInitial, bestFinal);
                         if (!useShuangpin()) {
                             matchPinyinCase(pinyin, actualPinyin);
                         }
+#else
+                    actualPinyin = PinyinEncoder::initialFinalToPinyinString(
+                        bestInitial, bestFinal);
+                    if (!useShuangpin()) {
+                        matchPinyinCase(pinyin, actualPinyin);
+#endif
                     }
+#ifdef MIO_ENABLE_SMART_LEARNING
                     if (!actualPinyin.empty()) {
                         if (c > from + len && c <= to + len) {
                             if (useShuangpin()) {
@@ -3072,20 +3469,58 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
                                 default:
                                     cursorInPinyin = actualPinyin.size();
                                     break;
+#else
+                }
+                if (!actualPinyin.empty()) {
+                    if (c > from + len && c <= to + len) {
+                        if (useShuangpin()) {
+                            switch (cursorInPinyin) {
+                            case 0:
+                                break;
+                            case 1:
+                                if (pinyin.size() == 2 &&
+                                    syls[0].first == PinyinInitial::Zero) {
+                                    actualPinyin = fcitx::stringutils::concat(
+                                        "_", actualPinyin);
                                 }
+                                // Zero case, we just append one.
+                                if (syls[0].first != PinyinInitial::Zero) {
+                                    cursorInPinyin =
+                                        PinyinEncoder::initialToString(
+                                            syls[0].first)
+                                            .size();
+#endif
+                                }
+#ifdef MIO_ENABLE_SMART_LEARNING
                             } else {
                                 cursorInPinyin = std::min(actualPinyin.size(),
                                                           cursorInPinyin);
                                 cursorInPinyin = fcitx::utf8::ncharByteLength(
                                     actualPinyin.begin(), cursorInPinyin);
+#else
+                                break;
+                            default:
+                                cursorInPinyin = actualPinyin.size();
+                                break;
+#endif
                             }
+#ifndef MIO_ENABLE_SMART_LEARNING
+                        } else {
+                            cursorInPinyin =
+                                std::min(actualPinyin.size(), cursorInPinyin);
+                            cursorInPinyin = fcitx::utf8::ncharByteLength(
+                                actualPinyin.begin(), cursorInPinyin);
+#endif
                         }
+#ifdef MIO_ENABLE_SMART_LEARNING
                         ss.append(actualPinyin);
                         resultSize += actualPinyin.size();
                     } else {
                         ss.append(pinyin.data(), pinyin.size());
                         resultSize += pinyin.size();
+#endif
                     }
+#ifdef MIO_ENABLE_SMART_LEARNING
                     if (c > from + len && c <= to + len) {
                         actualCursor = startPivot + cursorInPinyin;
                     }
@@ -3095,7 +3530,15 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
                 if (!first) {
                     ss += " ";
                     resultSize += 1;
+#else
+                    ss.append(actualPinyin);
+                    resultSize += actualPinyin.size();
+                } else {
+                    ss.append(pinyin.data(), pinyin.size());
+                    resultSize += pinyin.size();
+#endif
                 }
+#ifdef MIO_ENABLE_SMART_LEARNING
                 const auto tail = d->segs_.data().substr(coveredEnd);
                 const size_t startPivot = resultSize;
                 ss.append(tail.data(), tail.size());
@@ -3104,15 +3547,21 @@ PinyinContext::preeditWithCursor(PinyinPreeditMode mode) const {
                     const size_t rel =
                         std::min(c - coveredEnd - len, tail.size());
                     actualCursor = startPivot + rel;
+#else
+                if (c > from + len && c <= to + len) {
+                    actualCursor = startPivot + cursorInPinyin;
+#endif
                 }
             }
         }
+#ifdef MIO_ENABLE_SMART_LEARNING
     } else if (!d->segs_.data().empty()) {
         const auto raw = d->segs_.data();
         const size_t relCursor = std::min(c - len, raw.size());
         actualCursor = resultSize + relCursor;
         ss.append(raw.data(), raw.size());
         resultSize += raw.size();
+#endif
     }
     if (c == size()) {
         actualCursor = resultSize;
@@ -3186,11 +3635,14 @@ PinyinContext::candidateFullPinyin(const SentenceResult &candidate) const {
 
 void PinyinContext::learn() {
     FCITX_D();
+#ifdef MIO_ENABLE_SMART_LEARNING
     d->lastLearnRecord_ = {};
+#endif
     if (!selected()) {
         return;
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     auto &personal = d->ime_->personalProfile();
     const bool hasBacktrackCandidate =
         d->ime_->adaptiveBackspaceLearning() && !d->sp_ &&
@@ -3565,45 +4017,66 @@ void PinyinContext::learn() {
     d->backtrackStartOffset_ = 0;
     d->backtracking_ = false;
 
+#endif
     std::vector<HistoryBigram::WordWithCode> newSentence;
+#ifdef MIO_ENABLE_SMART_LEARNING
     if (auto [result, encodedWordPinyin, stPy, stWord] = d->learnWord();
+#else
+    if (auto [result, encodedWordPinyin] = d->learnWord();
+#endif
         result != LearnWordResult::Ignored) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         learnRecord.addedToUserDict = true;
         learnRecord.addedUserDictPinyin = stPy;
         learnRecord.addedUserDictWord = stWord;
+#endif
         // Do not insert custom to history for the first time.
         if (result == LearnWordResult::Normal) {
             // Create new sentence with the whole new learned word.
             newSentence.push_back({sentence(), encodedWordPinyin});
         } else {
+#ifdef MIO_ENABLE_SMART_LEARNING
             learnRecord.valid = true;
             d->lastLearnRecord_ = std::move(learnRecord);
+#endif
             return;
         }
     } else {
+#ifdef MIO_ENABLE_SMART_LEARNING
         if (!stPy.empty() && !stWord.empty()) {
             learnRecord.wasStagingCandidate = true;
             learnRecord.stagingPinyin = std::move(stPy);
             learnRecord.stagingWord = std::move(stWord);
         }
+#endif
         newSentence = selectedWordsWithPinyin();
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     // Always finalize lastLearnRecord_ BEFORE returning on non-pinyin segments
     // so Spell/Custom/mixed Chinese+English commits still support Undo,
     // Tap-to-Revert, and clean Habit chain transitions.
     learnRecord.valid = true;
+#endif
     if (std::ranges::any_of(newSentence, [](const auto &word) {
             return word.second.empty();
         })) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         d->lastLearnRecord_ = std::move(learnRecord);
+#else
+        // Don't add to history if there is any non-pinyin word.
+#endif
         return;
     }
 
     auto context = contextWordsWithPinyin();
+#ifdef MIO_ENABLE_SMART_LEARNING
     learnRecord.sentence = newSentence;
     d->lastLearnRecord_ = learnRecord;
     d->ime_->model()->history().addWithContext(context,
+#else
+    d->ime_->model()->history().addWithContext(contextWordsWithPinyin(),
+#endif
                                                std::move(newSentence));
 }
 
@@ -3685,6 +4158,7 @@ PinyinIME *PinyinContext::ime() const {
     FCITX_D();
     return d->ime_;
 }
+#ifdef MIO_ENABLE_SMART_LEARNING
 
 bool PinyinContext::typeWithTapHint(std::string_view s,
                                     const PinyinTapHint &hint) {
@@ -3920,4 +4394,5 @@ float PinyinContext::effectiveExactProtectMargin() const {
     FCITX_D();
     return d->effectiveExactProtectMargin_;
 }
+#endif
 } // namespace libime

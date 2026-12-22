@@ -13,8 +13,10 @@
 #include "libime/core/lattice.h"
 #include "libime/core/segmentgraph.h"
 #include "pinyindecoder_p.h"
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include "pinyinime.h"
 #include "pinyinpersonalprofile.h"
+#endif
 
 namespace libime {
 
@@ -42,6 +44,7 @@ bool PinyinLatticeNode::isCorrection() const {
     return d_ptr->isCorrection_;
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 bool PinyinLatticeNode::isSoftPhonology() const {
     if (!d_ptr) {
         return false;
@@ -49,6 +52,7 @@ bool PinyinLatticeNode::isSoftPhonology() const {
     return d_ptr->isSoftPhonology_;
 }
 
+#endif
 bool PinyinLatticeNode::anyCorrectionOnPath() const {
     const auto *pivot = this;
     while (pivot) {
@@ -60,6 +64,7 @@ bool PinyinLatticeNode::anyCorrectionOnPath() const {
     return false;
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 float PinyinLatticeNode::corrCost() const {
     if (!d_ptr) {
         return 0.0F;
@@ -82,6 +87,7 @@ std::span<const PinyinCorrectionOp> PinyinLatticeNode::correctionOps() const {
             std::min<size_t>(d_ptr->opCount_, d_ptr->ops_.size())};
 }
 
+#endif
 LatticeNode *PinyinDecoder::createLatticeNodeImpl(
     const SegmentGraphBase &graph, const LanguageModelBase *model,
     std::string_view word, WordIndex idx, SegmentGraphPath path,
@@ -98,6 +104,7 @@ LatticeNode *PinyinDecoder::createLatticeNodeImpl(
         }
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     // Continuous spatial + key-op correction costs are already computed ONCE
     // per segment edge in PinyinDictionary; here we inject encoded-pinyin
     // preference + word-level Mio-HBT UserTwin + L0 ephemeral entity rescue
@@ -111,9 +118,11 @@ LatticeNode *PinyinDecoder::createLatticeNodeImpl(
         cost += nodeBoost;
     }
 
+#endif
     return new PinyinLatticeNode(word, idx, std::move(path), state, cost,
                                  std::move(pinyinData));
 }
+#ifdef MIO_ENABLE_SMART_LEARNING
 
 bool PinyinDecoder::isExactNode(const LatticeNode *node) const {
     return !static_cast<const PinyinLatticeNode *>(node)->anyCorrectionOnPath();
@@ -143,4 +152,5 @@ float PinyinDecoder::transitionBonus(const LatticeNode *prev,
     return profile.scoreNodeContextualEncoded(prevWord, pyCur.encodedPinyin(),
                                               cur->word());
 }
+#endif
 } // namespace libime

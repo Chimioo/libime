@@ -4,8 +4,6 @@ include_directories(${CMAKE_CURRENT_BINARY_DIR})
 set(LIBIME_SINGLE_FILE_TEST
     testtable
     testpinyindata
-    testpinyinhabits
-    testpinyinusertwin
     testpinyinencoder
     testinputbuffer
     testhistorybigram
@@ -14,6 +12,13 @@ set(LIBIME_SINGLE_FILE_TEST
     testautophrasedict
     testtablerule
     )
+
+if(MIO_ENABLE_SMART_LEARNING)
+    list(APPEND LIBIME_SINGLE_FILE_TEST
+         testpinyinhabits
+         testpinyinusertwin
+         )
+endif()
 
 if (ENABLE_DATA)
     list(APPEND LIBIME_SINGLE_FILE_TEST

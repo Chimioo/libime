@@ -6,7 +6,9 @@
 
 #include "pinyindictionary.h"
 #include <algorithm>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <array>
+#endif
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -21,13 +23,17 @@
 #include <optional>
 #include <ostream>
 #include <queue>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <ranges>
 #include <span>
+#endif
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <unordered_map>
+#endif
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -47,15 +53,19 @@
 #include "libime/core/zstdfilter.h"
 #include "libime/pinyin/pinyinmatchstate.h"
 #include "constants.h"
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include "pinyincorrectionprofile.h"
 #include "pinyindata.h"
+#endif
 #include "pinyindecoder_p.h"
 #include "pinyinencoder.h"
 #include "pinyinmatchstate_p.h"
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include "pinyinpersonalprofile.h"
 #include "pinyinsyllablefst.h"
 #include "pinyintap.h"
 #include "shuangpinprofile.h"
+#endif
 
 namespace libime {
 
@@ -64,12 +74,15 @@ const float fuzzyCost = std::log10(0.5F);
 const size_t minimumLongWordLength = 3;
 const float invalidPinyinCost = -100.0F;
 const char pinyinHanziSep = '!';
+#ifdef MIO_ENABLE_SMART_LEARNING
 constexpr size_t kMaxTrieCorrPositionsPerStep = 12;
 constexpr uint8_t kMaxCorrStepsPerWord = 2;
+#endif
 
 constexpr uint32_t pinyinBinaryFormatMagic = 0x000fc613;
 constexpr uint32_t pinyinBinaryFormatVersion = 0x2;
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 constexpr PinyinFuzzyFlags kSmartCorrectionFlagsMask{
     PinyinFuzzyFlag::SmartCorrection,
     PinyinFuzzyFlag::SmartCorrectionFar,
@@ -78,7 +91,12 @@ constexpr PinyinFuzzyFlags kSmartCorrectionFlagsMask{
     PinyinFuzzyFlag::SmartCorrectionInsert,
     PinyinFuzzyFlag::SmartCorrectionOmit,
     PinyinFuzzyFlag::SmartCorrectionOmitInitialAmbiguous};
+#else
+struct PinyinSegmentGraphPathHasher {
+    PinyinSegmentGraphPathHasher(const SegmentGraph &graph) : graph_(graph) {}
+#endif
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 struct PinyinSegmentGraphPathHasher {
     PinyinSegmentGraphPathHasher(
         const SegmentGraph &graph, std::span<const PinyinTapHint> tapHints = {},
@@ -95,15 +113,28 @@ struct PinyinSegmentGraphPathHasher {
         if (path.size() <= 1) {
             return;
         }
+#else
+    // Generate a "|" separated raw pinyin string from given path, skip all
+    // separator.
+    std::string pathToPinyins(const SegmentGraphPath &path) const {
+        std::string result;
+        result.reserve(path.size() + path.back()->index() -
+                       path.front()->index() + 1);
+#endif
         const auto &data = graph_.data();
         auto iter = path.begin();
         while (iter + 1 < path.end()) {
             auto begin = (*iter)->index();
+#ifdef MIO_ENABLE_SMART_LEARNING
             const auto end = (*std::next(iter))->index();
+#else
+            auto end = (*std::next(iter))->index();
+#endif
             iter++;
             if (data[begin] == '\'') {
                 continue;
             }
+#ifdef MIO_ENABLE_SMART_LEARNING
             for (size_t idx = begin; idx < end; ++idx) {
                 const char ch = data[idx];
                 if (!emit(ch)) {
@@ -142,8 +173,17 @@ struct PinyinSegmentGraphPathHasher {
             }
             if (!emit('|')) {
                 return;
+#else
+            while (begin < end) {
+                result.push_back(data[begin]);
+                begin++;
+#endif
             }
+#ifndef MIO_ENABLE_SMART_LEARNING
+            result.push_back('|');
+#endif
         }
+#ifdef MIO_ENABLE_SMART_LEARNING
     }
 
     std::string pathToPinyins(const SegmentGraphPath &path) const {
@@ -157,44 +197,106 @@ struct PinyinSegmentGraphPathHasher {
             result.push_back(c);
             return true;
         });
+#endif
         return result;
     }
 
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // Generate hash for path but avoid allocate the string.
+#endif
     size_t operator()(const SegmentGraphPath &path) const {
         if (path.size() <= 1) {
             return 0;
         }
         boost::hash<char> hasher;
+#ifndef MIO_ENABLE_SMART_LEARNING
+
+#endif
         size_t seed = 0;
+#ifdef MIO_ENABLE_SMART_LEARNING
         forEachKeyByte(path, [&seed, &hasher](char c) {
             boost::hash_combine(seed, hasher(c));
             return true;
         });
+#else
+        const auto &data = graph_.data();
+        auto iter = path.begin();
+        while (iter + 1 < path.end()) {
+            auto begin = (*iter)->index();
+            auto end = (*std::next(iter))->index();
+            iter++;
+            if (data[begin] == '\'') {
+                continue;
+            }
+            while (begin < end) {
+                boost::hash_combine(seed, hasher(data[begin]));
+                begin++;
+            }
+            boost::hash_combine(seed, hasher('|'));
+        }
+#endif
         return seed;
     }
 
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // Check equality of pinyin string and the path. The string s should be
+    // equal to pathToPinyins(path), but this function just try to avoid
+    // allocate a string for comparison.
+#endif
     bool operator()(const SegmentGraphPath &path, const std::string &s) const {
         if (path.size() <= 1) {
             return false;
         }
         auto is = s.begin();
+#ifdef MIO_ENABLE_SMART_LEARNING
         bool ok = true;
         forEachKeyByte(path, [&is, &s, &ok](char c) {
             if (is == s.end() || *is != c) {
                 ok = false;
+#else
+        const auto &data = graph_.data();
+        auto iter = path.begin();
+        while (iter + 1 < path.end() && is != s.end()) {
+            auto begin = (*iter)->index();
+            auto end = (*std::next(iter))->index();
+            iter++;
+            if (data[begin] == '\'') {
+                continue;
+            }
+            while (begin < end && is != s.end()) {
+                if (*is != data[begin]) {
+                    return false;
+                }
+                is++;
+                begin++;
+            }
+            if (begin != end) {
+#endif
                 return false;
             }
+#ifdef MIO_ENABLE_SMART_LEARNING
             ++is;
             return true;
         });
         return ok && is == s.end();
+#else
+
+            if (is == s.end() || *is != '|') {
+                return false;
+            }
+            is++;
+        }
+        return iter + 1 == path.end() && is == s.end();
+#endif
     }
 
 private:
     const SegmentGraph &graph_;
+#ifdef MIO_ENABLE_SMART_LEARNING
     std::span<const PinyinTapHint> tapHints_;
     bool includeSpatialTags_ = false;
     const PhoneticEdgeArcMap *phoneticArcs_ = nullptr;
+#endif
 };
 
 struct SegmentGraphNodeGreater {
@@ -204,6 +306,10 @@ struct SegmentGraphNodeGreater {
     }
 };
 
+#ifndef MIO_ENABLE_SMART_LEARNING
+// Check if the prev not is a pinyin. Separator always contrains in its own
+// segment.
+#endif
 const SegmentGraphNode *prevIsSeparator(const SegmentGraph &graph,
                                         const SegmentGraphNode &node) {
     if (node.prevSize() == 1) {
@@ -256,11 +362,17 @@ inline void searchOneStep(
     nodes.splice(nodes.end(), std::move(extraNodes));
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 std::pair<size_t, size_t> fuzzyFactorSplit(PinyinFuzzyFlags flags) {
     size_t corrFactor = 0;
     size_t extraFactor = 0;
+#else
+size_t fuzzyFactor(PinyinFuzzyFlags flags) {
+    size_t factor = 0;
+#endif
     if (flags.test(PinyinFuzzyFlag::Correction)) {
         flags = flags.unset(PinyinFuzzyFlag::Correction);
+#ifdef MIO_ENABLE_SMART_LEARNING
         corrFactor += PINYIN_CORRECTION_FUZZY_FACTOR;
     }
     if (flags.test(PinyinFuzzyFlag::SmartCorrection)) {
@@ -289,14 +401,26 @@ std::pair<size_t, size_t> fuzzyFactorSplit(PinyinFuzzyFlags flags) {
     if (flags.test(PinyinFuzzyFlag::SmartCorrectionOmitInitialAmbiguous)) {
         flags = flags.unset(PinyinFuzzyFlag::SmartCorrectionOmitInitialAmbiguous);
         corrFactor += PINYIN_SMART_CORRECTION_OMIT_INITIAL_AMBIGUOUS_FACTOR;
+#else
+        factor += PINYIN_CORRECTION_FUZZY_FACTOR;
+#endif
     }
     if (flags.test(PinyinFuzzyFlag::AdvancedTypo)) {
         flags = flags.unset(PinyinFuzzyFlag::AdvancedTypo);
+#ifdef MIO_ENABLE_SMART_LEARNING
         extraFactor += PINYIN_ADVACNED_TYPO_FUZZY_FACTOR;
+#else
+        factor += PINYIN_ADVACNED_TYPO_FUZZY_FACTOR;
+#endif
     }
     if (flags != 0) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         extraFactor += 1;
+#else
+        factor += 1;
+#endif
     }
+#ifdef MIO_ENABLE_SMART_LEARNING
     return {corrFactor + extraFactor, corrFactor};
 }
 
@@ -449,6 +573,9 @@ bool scoreShuangpinEdgeCorrection(
         return true;
     }
     return false;
+#else
+    return factor;
+#endif
 }
 
 PinyinDictionary::TrieType loadTextImpl(std::istream &in) {
@@ -530,6 +657,7 @@ public:
         const SegmentGraph &graph, const GraphMatchCallback &callback,
         const std::unordered_set<const SegmentGraphNode *> &ignore,
         PinyinMatchState *matchState)
+#ifdef MIO_ENABLE_SMART_LEARNING
         : graph_(graph),
           tapHints_(matchState->tapHints()),
           hasAnySpatialOrTiming_(
@@ -542,15 +670,20 @@ public:
                             : &matchState->phoneticArcs()),
           hasher_(graph, tapHints_, hasAnySpatialOrTiming_, phoneticArcs_),
           callback_(callback), ignore_(ignore),
+#else
+        : graph_(graph), hasher_(graph), callback_(callback), ignore_(ignore),
+#endif
           matchedPathsMap_(&matchState->d_func()->matchedPaths_),
           nodeCacheMap_(&matchState->d_func()->nodeCacheMap_),
           matchCacheMap_(&matchState->d_func()->matchCacheMap_),
           flags_(matchState->fuzzyFlags()),
           spProfile_(matchState->shuangpinProfile()),
           correctionProfile_(matchState->correctionProfile()),
+#ifdef MIO_ENABLE_SMART_LEARNING
           personalProfile_(matchState->personalProfile()),
           adaptiveCorrectionLearning_(
               matchState->adaptiveCorrectionLearning()),
+#endif
           partialLongWordLimit_(matchState->partialLongWordLimit()) {}
 
     explicit PinyinMatchContext(
@@ -563,9 +696,11 @@ public:
     PinyinMatchContext(const PinyinMatchContext &) = delete;
 
     const SegmentGraph &graph_;
+#ifdef MIO_ENABLE_SMART_LEARNING
     std::span<const PinyinTapHint> tapHints_;
     bool hasAnySpatialOrTiming_ = false;
     const PhoneticEdgeArcMap *phoneticArcs_ = nullptr;
+#endif
     PinyinSegmentGraphPathHasher hasher_;
 
     const GraphMatchCallback &callback_;
@@ -576,8 +711,10 @@ public:
     PinyinFuzzyFlags flags_{PinyinFuzzyFlag::None};
     std::shared_ptr<const ShuangpinProfile> spProfile_;
     std::shared_ptr<const PinyinCorrectionProfile> correctionProfile_;
+#ifdef MIO_ENABLE_SMART_LEARNING
     const PinyinPersonalProfile *personalProfile_ = nullptr;
     bool adaptiveCorrectionLearning_ = false;
+#endif
     size_t partialLongWordLimit_ = 0;
 };
 
@@ -612,6 +749,9 @@ void PinyinDictionaryPrivate::addEmptyMatch(
     MatchedPinyinPaths &currentMatches) const {
     FCITX_Q();
     const SegmentGraph &graph = context.graph_;
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // Create a new starting point for current node, and put it in matchResult.
+#endif
     if (&currentNode != &graph.end() &&
         !graph.segment(currentNode.index(), currentNode.index() + 1)
              .starts_with("\'")) {
@@ -631,12 +771,17 @@ void PinyinDictionaryPrivate::addEmptyMatch(
             }
             const auto &trie = *q->trie(i);
             currentMatches.emplace_back(&trie, 0, vec, flags_[i]);
+#ifdef MIO_ENABLE_SMART_LEARNING
             currentMatches.back().triePositions().push_back(
                 PinyinTriePosition{});
+#else
+            currentMatches.back().triePositions().emplace_back(0, 0);
+#endif
         }
     }
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 /// Fast dictionary lookahead bonus used ONLY to guide beam retention among
 /// correction Trie positions (never added to extraCost_ / LM score).
 float probeTrieWordPrior(const PinyinTrie *trie, uint64_t pos) {
@@ -662,7 +807,13 @@ float probeTrieWordPrior(const PinyinTrie *trie, uint64_t pos) {
 PinyinTriePositions traverseAlongPathOneStepByScoredArcs(
     const MatchedPinyinPath &path, std::span<const ScoredPhoneticArc> arcs,
     bool enableBeamPruning) {
+#else
+PinyinTriePositions traverseAlongPathOneStepBySyllables(
+    const MatchedPinyinPath &path,
+    const MatchedPinyinSyllablesWithFuzzyFlags &syls) {
+#endif
     PinyinTriePositions positions;
+#ifdef MIO_ENABLE_SMART_LEARNING
     positions.reserve(std::min<size_t>(
         64, path.triePositions().size() * std::max<size_t>(1, arcs.size())));
 
@@ -686,7 +837,9 @@ PinyinTriePositions traverseAlongPathOneStepByScoredArcs(
         positions.push_back(cand);
     };
 
+#endif
     for (const auto &pr : path.triePositions()) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         for (const auto &arc : arcs) {
             if (arc.initial1 == PinyinInitial::Invalid) {
                 continue;
@@ -695,16 +848,39 @@ PinyinTriePositions traverseAlongPathOneStepByScoredArcs(
                 arc.isCorrection ? std::max<uint8_t>(1, arc.editCount) : 0;
             if (enableBeamPruning && arc.isCorrection &&
                 pr.corrSteps_ + stepEdits > kMaxCorrStepsPerWord) {
+#else
+        uint64_t _pos;
+        size_t fuzzies;
+        std::tie(_pos, fuzzies) = pr;
+        for (const auto &syl : syls) {
+            // make a copy
+            auto pos = _pos;
+            auto initial = static_cast<char>(syl.first);
+            const auto resultRaw = path.trie()->traverseRaw(&initial, 1, pos);
+            if (PinyinTrie::isNoPathRaw(resultRaw)) {
+#endif
                 continue;
             }
+#ifndef MIO_ENABLE_SMART_LEARNING
+            const auto &finals = syl.second;
+#endif
 
+#ifdef MIO_ENABLE_SMART_LEARNING
             auto pos = pr.pos_;
             const char init1 = static_cast<char>(arc.initial1);
             const auto init1Raw = path.trie()->traverseRaw(&init1, 1, pos);
             if (PinyinTrie::isNoPathRaw(init1Raw)) {
                 continue;
             }
+#else
+            auto updateNext = [fuzzies, &path, &positions](PinyinFinal pyFinal,
+                                                           size_t fuzzyFactor,
+                                                           auto pos) {
+                auto final = static_cast<char>(pyFinal);
+                const auto resultRaw = path.trie()->traverseRaw(&final, 1, pos);
+#endif
 
+#ifdef MIO_ENABLE_SMART_LEARNING
             auto makeNext = [&](uint64_t nextTriePos, uint8_t addSyls,
                                 float addExtra, float addCorr, bool isCorr,
                                 bool reqMulti) {
@@ -724,9 +900,17 @@ PinyinTriePositions traverseAlongPathOneStepByScoredArcs(
                 np.opCount_ = pr.opCount_;
                 if (arc.hasOp && np.opCount_ < np.ops_.size()) {
                     np.ops_[np.opCount_++] = arc.op;
+#else
+                if (!PinyinTrie::isNoPathRaw(resultRaw)) {
+                    size_t newFuzzies = fuzzies + fuzzyFactor;
+                    positions.emplace_back(pos, newFuzzies);
+#endif
                 }
+#ifdef MIO_ENABLE_SMART_LEARNING
                 upsertPos(np);
+#endif
             };
+#ifdef MIO_ENABLE_SMART_LEARNING
 
             if (arc.final1 != PinyinFinal::Invalid) {
                 const char fin1 = static_cast<char>(arc.final1);
@@ -747,10 +931,16 @@ PinyinTriePositions traverseAlongPathOneStepByScoredArcs(
                 } else {
                     makeNext(pos, 1, arc.extraCost, arc.corrCost,
                              arc.isCorrection, arc.requiresMultiSyllable);
+#else
+            if (finals.size() > 1 || finals[0].first != PinyinFinal::Invalid) {
+                for (auto final : finals) {
+                    updateNext(final.first, fuzzyFactor(final.second), pos);
+#endif
                 }
             } else if (!path.flags_.test(PinyinDictFlag::FullMatch)) {
                 for (char test = PinyinEncoder::firstFinal;
                      test <= PinyinEncoder::lastFinal; test++) {
+#ifdef MIO_ENABLE_SMART_LEARNING
                     auto finalChar =
                         static_cast<char>(static_cast<PinyinFinal>(test));
                     auto posCopy = pos;
@@ -772,10 +962,14 @@ PinyinTriePositions traverseAlongPathOneStepByScoredArcs(
                         nextPos.opCount_ = pr.opCount_;
                         upsertPos(nextPos);
                     }
+#else
+                    updateNext(static_cast<PinyinFinal>(test), 1, pos);
+#endif
                 }
             }
         }
     }
+#ifdef MIO_ENABLE_SMART_LEARNING
 
     constexpr size_t kMaxTrieExactPositionsPerStep = 64;
     if (positions.size() > kMaxTrieExactPositionsPerStep ||
@@ -862,6 +1056,7 @@ PinyinTriePositions traverseAlongPathOneStepByScoredArcs(
         }
     }
 
+#endif
     return positions;
 }
 
@@ -869,6 +1064,7 @@ template <typename T>
 void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
                       bool matchLongWord, const T &callback) {
     for (const auto &pr : path.triePositions()) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         const size_t sylCount =
             pr.sylCount_ > 0 ? static_cast<size_t>(pr.sylCount_) : path.size();
         if (pr.requiresMultiSyllable_ && sylCount <= 1) {
@@ -882,21 +1078,49 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
         const auto ops = pr.ops_;
         const uint8_t opCount = pr.opCount_;
         if (matchLongWord && !isCorrection) {
+#else
+        uint64_t pos;
+        size_t fuzzies;
+        std::tie(pos, fuzzies) = pr;
+        const float extraCost = fuzzies * fuzzyCost;
+        // This is an inaccuration estimation, since fuzzies may contain real
+        // fuzzy pinyin. But since this value is 10, it is a good estimate.
+        // After all 10 fuzzies in a word is kinda impossible.
+        const bool isCorrection = fuzzies >= PINYIN_CORRECTION_FUZZY_FACTOR;
+        if (matchLongWord) {
+#endif
             path.trie()->foreach(
+#ifdef MIO_ENABLE_SMART_LEARNING
                 [userDict, &path, &callback, sylCount, extraCost, corrCost,
                  isCorrection, isSoftPhonology, ops,
                  opCount](PinyinTrie::value_type value, size_t len,
                           uint64_t pos) {
+#else
+                [userDict, &path, &callback, extraCost, isCorrection](
+                    PinyinTrie::value_type value, size_t len, uint64_t pos) {
+#endif
                     std::string s;
+#ifdef MIO_ENABLE_SMART_LEARNING
                     s.reserve(len + (sylCount * 2));
                     path.trie()->suffix(s, len + (sylCount * 2), pos);
                     if (size_t separator = s.find(pinyinHanziSep, sylCount * 2);
+#else
+                    s.reserve(len + (path.size() * 2));
+                    path.trie()->suffix(s, len + (path.size() * 2), pos);
+                    if (size_t separator =
+                            s.find(pinyinHanziSep, path.size() * 2);
+#endif
                         separator != std::string::npos) {
                         std::string_view view(s);
                         auto encodedPinyin = view.substr(0, separator);
                         auto hanzi = view.substr(separator + 1);
                         const size_t lengthDiff =
+#ifdef MIO_ENABLE_SMART_LEARNING
                             ((encodedPinyin.size() / 2) - sylCount);
+#else
+                            ((encodedPinyin.size() / 2) - path.size());
+                        // Don't match long word for "custom".
+#endif
                         if (path.trie() == userDict && value < 0 &&
                             lengthDiff > 0) {
                             return true;
@@ -905,8 +1129,12 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
 
                         callback(encodedPinyin, hanzi,
                                  value + extraCost + overLengthCost,
+#ifdef MIO_ENABLE_SMART_LEARNING
                                  isCorrection, corrCost, ops, opCount,
                                  isSoftPhonology);
+#else
+                                 isCorrection);
+#endif
                     }
                     return true;
                 },
@@ -919,18 +1147,37 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
             }
 
             path.trie()->foreach(
+#ifdef MIO_ENABLE_SMART_LEARNING
                 [&path, &callback, sylCount, extraCost, corrCost, isCorrection,
                  isSoftPhonology, ops, opCount](PinyinTrie::value_type value,
                                                 size_t len, uint64_t pos) {
+#else
+                [&path, &callback, extraCost, isCorrection](
+                    PinyinTrie::value_type value, size_t len, uint64_t pos) {
+#endif
                     std::string s;
+#ifdef MIO_ENABLE_SMART_LEARNING
                     s.reserve(len + (sylCount * 2) + 1);
                     path.trie()->suffix(s, len + (sylCount * 2) + 1, pos);
+#else
+                    s.reserve(len + (path.size() * 2) + 1);
+                    path.trie()->suffix(s, len + (path.size() * 2) + 1, pos);
+#endif
                     std::string_view view(s);
+#ifdef MIO_ENABLE_SMART_LEARNING
                     auto encodedPinyin = view.substr(0, sylCount * 2);
                     auto hanzi = view.substr((sylCount * 2) + 1);
+#else
+                    auto encodedPinyin = view.substr(0, path.size() * 2);
+                    auto hanzi = view.substr((path.size() * 2) + 1);
+#endif
                     callback(encodedPinyin, hanzi, value + extraCost,
+#ifdef MIO_ENABLE_SMART_LEARNING
                              isCorrection, corrCost, ops, opCount,
                              isSoftPhonology);
+#else
+                             isCorrection);
+#endif
                     return true;
                 },
                 pos);
@@ -938,6 +1185,7 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
     }
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 const std::unordered_set<std::string_view> &exactRegularSyllableSet() {
     static const std::unordered_set<std::string_view> syls = []() {
         std::unordered_set<std::string_view> s;
@@ -1032,6 +1280,7 @@ float computeImplicitInnerSplitCost(const SegmentGraph &graph,
     return penalty;
 }
 
+#endif
 bool PinyinDictionaryPrivate::matchWordsForOnePath(
     const PinyinMatchContext &context, const MatchedPinyinPath &path) const {
     FCITX_Q();
@@ -1045,6 +1294,9 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
         return false;
     }
 
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // minimumLongWordLength is to prevent algorithm runs too slow.
+#endif
     const bool matchLongWordEnabled =
         context.partialLongWordLimit_ &&
         std::max(minimumLongWordLength, context.partialLongWordLimit_) + 1 <=
@@ -1054,21 +1306,34 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
     const bool matchLongWord =
         (path.path_.back() == &context.graph_.end() && matchLongWordEnabled);
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     const float implicitSplitCost =
         context.spProfile_
             ? 0.0F
             : computeImplicitInnerSplitCost(context.graph_, path.path_);
 
     auto foundOneWord = [&path, &prevNode, &matched, &context, implicitSplitCost](
+#else
+    auto foundOneWord = [&path, &prevNode, &matched, &context](
+#endif
                             std::string_view encodedPinyin, WordNode &word,
+#ifdef MIO_ENABLE_SMART_LEARNING
                             float cost, bool isCorrection, float corrCost,
                             const std::array<PinyinCorrectionOp, 2> &ops,
                             uint8_t opCount, bool isSoftPhonology) {
         context.callback_(path.path_, word, cost + implicitSplitCost,
+#else
+                            float cost, bool isCorrection) {
+        context.callback_(path.path_, word, cost,
+#endif
                           std::make_unique<PinyinLatticeNodePrivate>(
+#ifdef MIO_ENABLE_SMART_LEARNING
                               encodedPinyin, isCorrection,
                               context.spProfile_ != nullptr, corrCost, ops,
                               opCount, isSoftPhonology));
+#else
+                              encodedPinyin, isCorrection));
+#endif
         if (path.size() == 1 &&
             path.path_[path.path_.size() - 2] == &prevNode) {
             matched = true;
@@ -1076,9 +1341,13 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
     };
 
     if (context.matchCacheMap_) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         auto &matchCache =
             context.matchCacheMap_->try_emplace(path.trie(), 1024)
                 .first->second;
+#else
+        auto &matchCache = (*context.matchCacheMap_)[path.trie()];
+#endif
         auto *result =
             matchCache.find(path.path_, context.hasher_, context.hasher_);
         if (!result) {
@@ -1090,33 +1359,55 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
             matchWordsOnTrie(
                 q->trie(PinyinDictionary::UserDict), path, matchLongWordEnabled,
                 [&items](std::string_view encodedPinyin, std::string_view hanzi,
+#ifdef MIO_ENABLE_SMART_LEARNING
                          float cost, bool isCorrection, float corrCost,
                          const std::array<PinyinCorrectionOp, 2> &ops,
                          uint8_t opCount, bool isSoftPhonology) {
                     items.emplace_back(hanzi, cost, encodedPinyin, isCorrection,
                                        corrCost, ops, opCount, isSoftPhonology);
+#else
+                         float cost, bool isCorrection) {
+                    items.emplace_back(hanzi, cost, encodedPinyin,
+                                       isCorrection);
+#endif
                 });
         }
         for (auto &item : *result) {
+#ifdef MIO_ENABLE_SMART_LEARNING
             if (!matchLongWord && !item.isCorrection_ &&
+#else
+            if (!matchLongWord &&
+#endif
                 item.encodedPinyin_.size() / 2 > path.size()) {
                 continue;
             }
             foundOneWord(item.encodedPinyin_, item.word_, item.value_,
+#ifdef MIO_ENABLE_SMART_LEARNING
                          item.isCorrection_, item.corrValue_, item.ops_,
                          item.opCount_, item.isSoftPhonology_);
+#else
+                         item.isCorrection_);
+#endif
         }
     } else {
         matchWordsOnTrie(
             q->trie(PinyinDictionary::UserDict), path, matchLongWord,
             [&foundOneWord](std::string_view encodedPinyin,
                             std::string_view hanzi, float cost,
+#ifdef MIO_ENABLE_SMART_LEARNING
                             bool isCorrection, float corrCost,
                             const std::array<PinyinCorrectionOp, 2> &ops,
                             uint8_t opCount, bool isSoftPhonology) {
+#else
+                            bool isCorrection) {
+#endif
                 WordNode word(hanzi, InvalidWordIndex);
+#ifdef MIO_ENABLE_SMART_LEARNING
                 foundOneWord(encodedPinyin, word, cost, isCorrection, corrCost,
                              ops, opCount, isSoftPhonology);
+#else
+                foundOneWord(encodedPinyin, word, cost, isCorrection);
+#endif
             });
     }
 
@@ -1134,6 +1425,7 @@ bool PinyinDictionaryPrivate::matchWords(
     return matched;
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 namespace {
 
 std::vector<ScoredPhoneticArc>
@@ -1257,6 +1549,7 @@ buildScoredArcsForEdge(const PinyinMatchContext &context,
 
 } // namespace
 
+#endif
 void PinyinDictionaryPrivate::findMatchesBetween(
     const PinyinMatchContext &context, const SegmentGraphNode &prevNode,
     const SegmentGraphNode &currentNode,
@@ -1264,14 +1557,24 @@ void PinyinDictionaryPrivate::findMatchesBetween(
     const SegmentGraph &graph = context.graph_;
     auto &matchedPathsMap = *context.matchedPathsMap_;
     auto pinyin = graph.segment(prevNode, currentNode);
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // If predecessor is a separator, just copy every existing match result
+    // over and don't traverse on the trie.
+#endif
     if (pinyin.starts_with("\'")) {
         const auto &prevMatches = matchedPathsMap[&prevNode];
         for (const auto &match : prevMatches) {
+#ifndef MIO_ENABLE_SMART_LEARNING
+            // copy the path, and append current node.
+#endif
             auto path = match.path_;
             path.push_back(&currentNode);
             currentMatches.emplace_back(match.result_, std::move(path),
                                         match.flags_);
         }
+#ifndef MIO_ENABLE_SMART_LEARNING
+        // If the last segment is separator, there
+#endif
         if (&currentNode == &graph.end()) {
             WordNode word("", 0);
             context.callback_({&prevNode, &currentNode}, word, 0, nullptr);
@@ -1279,6 +1582,7 @@ void PinyinDictionaryPrivate::findMatchesBetween(
         return;
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     const bool isSmart =
         context.correctionProfile_ && context.correctionProfile_->isSmart() &&
         context.flags_.testAny(kSmartCorrectionFlagsMask |
@@ -1293,16 +1597,34 @@ void PinyinDictionaryPrivate::findMatchesBetween(
         return *lazyScoredArcs;
     };
 
+#else
+    const auto syls =
+        context.spProfile_
+            ? PinyinEncoder::shuangpinToSyllablesWithFuzzyFlags(
+                  pinyin, *context.spProfile_, context.flags_)
+            : PinyinEncoder::stringToSyllablesWithFuzzyFlags(
+                  pinyin, context.correctionProfile_.get(), context.flags_);
+#endif
     const MatchedPinyinPaths &prevMatchedPaths = matchedPathsMap[&prevNode];
     MatchedPinyinPaths newPaths;
     for (const auto &path : prevMatchedPaths) {
+#ifndef MIO_ENABLE_SMART_LEARNING
+        // Make a copy of path so we can modify based on it.
+#endif
         auto segmentPath = path.path_;
         segmentPath.push_back(&currentNode);
 
+#ifndef MIO_ENABLE_SMART_LEARNING
+        // A map from trie (dict) to a lru cache.
+#endif
         if (context.nodeCacheMap_) {
+#ifdef MIO_ENABLE_SMART_LEARNING
             auto &nodeCache =
                 context.nodeCacheMap_->try_emplace(path.trie(), 1024)
                     .first->second;
+#else
+            auto &nodeCache = (*context.nodeCacheMap_)[path.trie()];
+#endif
             auto *p =
                 nodeCache.find(segmentPath, context.hasher_, context.hasher_);
             std::shared_ptr<MatchedPinyinTrieNodes> result;
@@ -1312,8 +1634,12 @@ void PinyinDictionaryPrivate::findMatchesBetween(
                 nodeCache.insert(context.hasher_.pathToPinyins(segmentPath),
                                  result);
                 result->triePositions_ =
+#ifdef MIO_ENABLE_SMART_LEARNING
                     traverseAlongPathOneStepByScoredArcs(
                         path, getScoredArcs(), isSmart);
+#else
+                    traverseAlongPathOneStepBySyllables(path, syls);
+#endif
             } else {
                 result = *p;
                 assert(result->size_ == path.size() + 1);
@@ -1323,12 +1649,20 @@ void PinyinDictionaryPrivate::findMatchesBetween(
                 newPaths.emplace_back(result, segmentPath, path.flags_);
             }
         } else {
+#ifndef MIO_ENABLE_SMART_LEARNING
+            // make an empty one
+#endif
             newPaths.emplace_back(path.trie(), path.size() + 1, segmentPath,
                                   path.flags_);
 
             newPaths.back().result_->triePositions_ =
+#ifdef MIO_ENABLE_SMART_LEARNING
                 traverseAlongPathOneStepByScoredArcs(
                     path, getScoredArcs(), isSmart);
+#else
+                traverseAlongPathOneStepBySyllables(path, syls);
+            // if there's nothing, pop it.
+#endif
             if (newPaths.back().triePositions().empty()) {
                 newPaths.pop_back();
             }
@@ -1336,7 +1670,14 @@ void PinyinDictionaryPrivate::findMatchesBetween(
     }
 
     if (!context.ignore_.contains(&currentNode)) {
+#ifndef MIO_ENABLE_SMART_LEARNING
+        // after we match current syllable, we first try to match word.
+#endif
         if (!matchWords(context, newPaths)) {
+#ifndef MIO_ENABLE_SMART_LEARNING
+            // If we failed to match any length 1 word, add a new empty word
+            // to make lattice connect together.
+#endif
             SegmentGraphPath vec;
             vec.reserve(3);
             if (const auto *prevPrev =
@@ -1358,12 +1699,21 @@ void PinyinDictionaryPrivate::matchNode(
     const PinyinMatchContext &context,
     const SegmentGraphNode &currentNode) const {
     auto &matchedPathsMap = *context.matchedPathsMap_;
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // Check if the node has been searched already.
+#endif
     if (matchedPathsMap.contains(&currentNode)) {
         return;
     }
     auto &currentMatches = matchedPathsMap[&currentNode];
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // To create a new start.
+#endif
     addEmptyMatch(context, currentNode, currentMatches);
 
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // Iterate all predecessor and search from them.
+#endif
     for (const auto &prevNode : currentNode.prevs()) {
         findMatchesBetween(context, prevNode, currentNode, currentMatches);
     }
@@ -1381,26 +1731,51 @@ void PinyinDictionary::matchPrefixImpl(
                                     static_cast<PinyinMatchState *>(helper)}
                : PinyinMatchContext{graph, callback, ignore, localMatchedPaths};
 
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // A queue to make sure that node with smaller index will be visted first
+    // because we want to make sure every predecessor node are visited before
+    // visit the current node.
+#endif
     using SegmentGraphNodeQueue =
         std::priority_queue<const SegmentGraphNode *,
                             std::vector<const SegmentGraphNode *>,
                             SegmentGraphNodeGreater>;
     SegmentGraphNodeQueue q;
+#ifdef MIO_ENABLE_SMART_LEARNING
     std::unordered_set<const SegmentGraphNode *> queued;
     queued.reserve(graph.size() * 2 + 4);
+#endif
 
     const auto &start = graph.start();
+#ifdef MIO_ENABLE_SMART_LEARNING
     queued.insert(&start);
+#endif
     q.push(&start);
 
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // The match is done with a bfs.
+    // E.g
+    // xian is
+    // start - xi - an - end
+    //       \           /
+    //        -- xian ---
+    // We start with start, then xi, then an and xian, then end.
+#endif
     while (!q.empty()) {
         const auto *currentNode = q.top();
         q.pop();
 
+#ifndef MIO_ENABLE_SMART_LEARNING
+        // Push successors into the queue.
+#endif
         for (const auto &node : currentNode->nexts()) {
+#ifdef MIO_ENABLE_SMART_LEARNING
             if (queued.insert(&node).second) {
                 q.push(&node);
             }
+#else
+            q.push(&node);
+#endif
         }
 
         d->matchNode(context, *currentNode);
@@ -1610,6 +1985,7 @@ bool PinyinDictionary::removeWord(size_t idx, std::string_view fullPinyin,
         idx, std::string_view(result.data(), result.size()));
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 size_t PinyinDictionary::removeWordByText(size_t idx, std::string_view hanzi) {
     if (idx >= dictSize() || hanzi.empty()) {
         return 0;
@@ -1636,6 +2012,7 @@ size_t PinyinDictionary::removeWordByText(size_t idx, std::string_view hanzi) {
     return removed;
 }
 
+#endif
 void PinyinDictionary::setFlags(size_t idx, PinyinDictFlags flags) {
     FCITX_D();
     if (idx >= dictSize()) {

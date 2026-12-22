@@ -156,7 +156,9 @@ public:
     }
 
     State &state() { return state_; }
+#ifdef MIO_ENABLE_SMART_LEARNING
     const State &state() const { return state_; }
+#endif
 
 protected:
     SegmentGraphPath path_;

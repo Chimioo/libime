@@ -7,17 +7,23 @@
 #define _FCITX_LIBIME_PINYIN_PINYINIME_H_
 
 #include <cstddef>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <istream>
+#endif
 #include <limits>
 #include <memory>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <ostream>
 #include <string_view>
+#endif
 #include <fcitx-utils/connectableobject.h>
 #include <fcitx-utils/macros.h>
 #include <libime/pinyin/libimepinyin_export.h>
 #include <libime/pinyin/pinyincorrectionprofile.h>
 #include <libime/pinyin/pinyinencoder.h>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <libime/pinyin/pinyinpersonalprofile.h>
+#endif
 
 namespace libime {
 
@@ -72,6 +78,7 @@ public:
         std::shared_ptr<const PinyinCorrectionProfile> profile);
     std::shared_ptr<const PinyinCorrectionProfile> correctionProfile() const;
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     void setAdaptiveCorrectionLearning(bool enabled);
     bool adaptiveCorrectionLearning() const;
     float exactCorrectionMargin() const;
@@ -87,6 +94,7 @@ public:
     void clearPersonalProfile();
     void forgetPersonalWord(std::string_view word);
 
+#endif
     float maxDistance() const;
     float minPath() const;
 

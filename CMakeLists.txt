@@ -16,6 +16,7 @@ set(GCOV_TOOL "gcov" CACHE STRING "Path to gcov tool used by coverage.")
 option(ENABLE_DOC "Build doxygen" Off)
 option(ENABLE_DATA "Build data" On)
 option(ENABLE_TOOLS "Build tools" On)
+option(MIO_ENABLE_SMART_LEARNING "Enable SmartQwerty and Smart Learning" On)
 
 #########################################
 # Dependency

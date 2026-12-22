@@ -5,34 +5,44 @@
  */
 #include "pinyinprediction.h"
 #include <algorithm>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <array>
 #include <cmath>
+#endif
 #include <cstddef>
 #include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <tuple>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <unordered_map>
+#endif
 #include <unordered_set>
 #include <utility>
 #include <vector>
 #include <fcitx-utils/macros.h>
 #include <fcitx-utils/misc.h>
 #include <fcitx-utils/stringutils.h>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <fcitx-utils/utf8.h>
+#endif
 #include "libime/core/historybigram.h"
 #include "libime/core/languagemodel.h"
 #include "libime/core/prediction.h"
 #include "libime/pinyin/pinyindictionary.h"
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include "libime/pinyin/pinyinpersonalprofile.h"
+#endif
 
 namespace libime {
 
 class PinyinPredictionPrivate {
 public:
     const PinyinDictionary *dict_ = nullptr;
+#ifdef MIO_ENABLE_SMART_LEARNING
     const PinyinPersonalProfile *personal_ = nullptr;
+#endif
 };
 
 PinyinPrediction::PinyinPrediction()
@@ -40,6 +50,7 @@ PinyinPrediction::PinyinPrediction()
 
 PinyinPrediction::~PinyinPrediction() {}
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 bool PinyinPrediction::blendContinuation(ScoredCandidates &candidates, std::string tail,
                                          size_t limit) {
     const size_t pos = std::min<size_t>(3, candidates.size());
@@ -154,16 +165,40 @@ void PinyinPrediction::blendHabitsScored(ScoredCandidates &candidates,
     }
 }
 
+#endif
 void PinyinPrediction::setPinyinDictionary(const PinyinDictionary *dict) {
     FCITX_D();
     d->dict_ = dict;
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 void PinyinPrediction::setPersonalProfile(const PinyinPersonalProfile *profile) {
+#else
+std::vector<std::pair<std::string, PinyinPredictionSource>>
+PinyinPrediction::predict(const State &state,
+                          const std::vector<std::string> &sentence,
+                          std::string_view lastEncodedPinyin, size_t maxSize) {
+#endif
     FCITX_D();
+#ifdef MIO_ENABLE_SMART_LEARNING
     d->personal_ = profile;
 }
+#else
+    std::vector<std::pair<std::string, PinyinPredictionSource>> finalResult;
 
+    if (lastEncodedPinyin.empty() || sentence.empty()) {
+        auto result = Prediction::predictWithScore(state, sentence, maxSize);
+        std::ranges::transform(result, std::back_inserter(finalResult),
+                               [](std::pair<std::string, float> &value) {
+                                   return std::make_pair(
+                                       std::move(value.first),
+                                       PinyinPredictionSource::Model);
+                               });
+        return finalResult;
+    }
+#endif
+
+#ifdef MIO_ENABLE_SMART_LEARNING
 PinyinPrediction::ScoredCandidates
 PinyinPrediction::predictWithScore(const State &state,
                                    const std::vector<std::string> &sentence,
@@ -172,11 +207,16 @@ PinyinPrediction::predictWithScore(const State &state,
     FCITX_D();
     auto cmp = [](const auto &lhs, const auto &rhs) {
         if (std::get<float>(lhs) != std::get<float>(rhs)) {
+#else
+    auto cmp = [](auto &lhs, auto &rhs) {
+        if (std::get<float>(lhs) != std::get<float>((rhs))) {
+#endif
             return std::get<float>(lhs) > std::get<float>(rhs);
         }
         return std::get<std::string>(lhs) < std::get<std::string>(rhs);
     };
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     auto makeHabitCtxAndBefore = [&]() -> std::pair<PinyinHabitMemory::Context, std::string> {
         PinyinHabitMemory::Context hctx;
         std::string before;
@@ -413,6 +453,11 @@ PinyinPrediction::predictWithScore(const State &state,
 
     ScoredCandidates intermedidateResult;
     intermedidateResult.reserve(result.size() + 16);
+#else
+    auto result = Prediction::predictWithScore(state, sentence, maxSize);
+    std::vector<std::tuple<std::string, float, PinyinPredictionSource>>
+        intermedidateResult;
+#endif
     std::ranges::transform(result, std::back_inserter(intermedidateResult),
                            [](std::pair<std::string, float> &value) {
                                return std::make_tuple(
@@ -425,25 +470,45 @@ PinyinPrediction::predictWithScore(const State &state,
     State outState;
     std::vector<WordNode> nodes;
     std::unordered_set<std::string> dup;
+#ifdef MIO_ENABLE_SMART_LEARNING
     float adjust = 0.0F;
+#endif
     if (!sentence.empty()) {
         nodes.reserve(sentence.size());
         for (const auto &word : fcitx::MakeIterRange(
                  sentence.begin(), std::prev(sentence.end()))) {
             auto idx = model()->index(word);
             nodes.emplace_back(word, idx);
+#ifdef MIO_ENABLE_SMART_LEARNING
             model()->LanguageModel::score(prevState, nodes.back(), outState);
+#else
+            model()->score(prevState, nodes.back(), outState);
+#endif
             prevState = outState;
         }
+#ifndef MIO_ENABLE_SMART_LEARNING
+        // We record the last score for the sentence word to adjust the partial
+        // score. E.g. for 无, model may contain 压力 and dict contain 聊 score
+        // of 聊 should be P(...|无聊) and score of 压力 should be P(...|无) *
+        // P(...无|压力) adjust is the P(...|无) here.
+#endif
         nodes.emplace_back(sentence.back(), model()->index(sentence.back()));
+#ifdef MIO_ENABLE_SMART_LEARNING
         adjust =
             model()->LanguageModel::score(prevState, nodes.back(), outState);
         for (auto &item : intermedidateResult) {
             std::get<float>(item) += adjust;
             dup.insert(std::get<std::string>(item));
+#else
+        float adjust = model()->score(prevState, nodes.back(), outState);
+        for (auto &result : intermedidateResult) {
+            std::get<float>(result) += adjust;
+            dup.insert(std::get<std::string>(result));
+#endif
         }
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     if (d->dict_ && !sentence.empty()) {
         d->dict_->matchWordsPrefix(
             lastEncodedPinyin.data(), lastEncodedPinyin.size(),
@@ -451,12 +516,28 @@ PinyinPrediction::predictWithScore(const State &state,
              fetchSize](std::string_view, std::string_view hz, float cost) {
                 if (sentence.back().size() < hz.size() &&
                     hz.starts_with(sentence.back())) {
+#else
+    d->dict_->matchWordsPrefix(
+        lastEncodedPinyin.data(), lastEncodedPinyin.size(),
+        [this, &sentence, &prevState, &cmp, &intermedidateResult, &dup,
+         maxSize](std::string_view, std::string_view hz, float cost) {
+            if (sentence.back().size() < hz.size() &&
+                hz.starts_with(sentence.back())) {
+#endif
 
+#ifdef MIO_ENABLE_SMART_LEARNING
                     std::string newWord(hz.substr(sentence.back().size()));
                     if (dup.contains(newWord)) {
                         return true;
                     }
+#else
+                std::string newWord(hz.substr(sentence.back().size()));
+                if (dup.contains(newWord)) {
+                    return true;
+                }
+#endif
 
+#ifdef MIO_ENABLE_SMART_LEARNING
                     const auto hzIdx = model()->index(hz);
                     WordNode hzNode(hz, hzIdx);
                     State hzOut;
@@ -481,18 +562,54 @@ PinyinPrediction::predictWithScore(const State &state,
                             std::get<std::string>(intermedidateResult.back()));
                         intermedidateResult.pop_back();
                     }
+#else
+                std::tuple<std::string, float, PinyinPredictionSource> newItem{
+                    std::move(newWord),
+                    cost + model()->singleWordScore(prevState, hz),
+                    PinyinPredictionSource::Dictionary};
+
+                dup.insert(std::get<std::string>(newItem));
+                intermedidateResult.push_back(std::move(newItem));
+                std::ranges::push_heap(intermedidateResult, cmp);
+                while (intermedidateResult.size() > maxSize) {
+                    std::ranges::pop_heap(intermedidateResult, cmp);
+                    dup.erase(
+                        std::get<std::string>(intermedidateResult.back()));
+                    intermedidateResult.pop_back();
+#endif
                 }
+#ifdef MIO_ENABLE_SMART_LEARNING
                 return true;
             });
     }
+#else
+            }
+            return true;
+        });
+#endif
 
     std::ranges::sort_heap(intermedidateResult, cmp);
+#ifdef MIO_ENABLE_SMART_LEARNING
     appendSemanticRecalls(intermedidateResult, state, adjust);
     applyPersonalRerank(intermedidateResult, adjust);
     return intermedidateResult;
+#else
+    std::ranges::transform(
+        intermedidateResult, std::back_inserter(finalResult), [](auto &value) {
+            return std::make_pair(std::move(std::get<std::string>(value)),
+                                  std::get<PinyinPredictionSource>(value));
+        });
+
+    return finalResult;
+#endif
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 PinyinPrediction::ScoredCandidates PinyinPrediction::predictWithScore(
+#else
+std::vector<std::pair<std::string, PinyinPredictionSource>>
+PinyinPrediction::predict(
+#endif
     const State &state,
     const std::vector<libime::HistoryBigram::WordWithCode> &sentence,
     size_t maxSize) {
@@ -505,6 +622,7 @@ PinyinPrediction::ScoredCandidates PinyinPrediction::predictWithScore(
     if (!sentence.empty()) {
         lastPinyin = sentence.back().second;
     }
+#ifdef MIO_ENABLE_SMART_LEARNING
     return predictWithScore(state, words, lastPinyin, maxSize);
 }
 
@@ -535,6 +653,9 @@ PinyinPrediction::predict(
                                  std::get<2>(value));
     }
     return finalResult;
+#else
+    return predict(state, words, lastPinyin, maxSize);
+#endif
 }
 
 std::vector<std::string>

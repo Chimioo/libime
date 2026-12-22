@@ -76,7 +76,9 @@ public:
                  std::string_view hanzi, float cost = 0.0F);
     bool removeWord(size_t idx, std::string_view fullPinyin,
                     std::string_view hanzi);
+#ifdef MIO_ENABLE_SMART_LEARNING
     size_t removeWordByText(size_t idx, std::string_view hanzi);
+#endif
     std::optional<float> lookupWord(size_t idx, std::string_view fullPinyin,
                                     std::string_view hanzi) const;
 

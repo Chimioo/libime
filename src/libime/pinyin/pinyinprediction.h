@@ -10,7 +10,9 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <tuple>
+#endif
 #include <utility>
 #include <vector>
 #include <fcitx-utils/macros.h>
@@ -18,12 +20,16 @@
 #include <libime/core/prediction.h>
 #include <libime/pinyin/libimepinyin_export.h>
 #include <libime/pinyin/pinyindictionary.h>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <libime/pinyin/pinyinhabits.h>
+#endif
 #include "libime/core/historybigram.h"
 
 namespace libime {
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 class PinyinPersonalProfile;
+#endif
 class PinyinPredictionPrivate;
 
 enum class PinyinPredictionSource { Model, Dictionary };
@@ -42,6 +48,7 @@ public:
      */
     void setPinyinDictionary(const PinyinDictionary *dict);
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     /**
      * Optionally attach personal profile (Mio-HBT UserTwin + L0 ephemeral
      * entities) so next-word predictions benefit from Persona + 24-dim Topic
@@ -74,6 +81,7 @@ public:
         const std::vector<libime::HistoryBigram::WordWithCode> &sentence,
         size_t maxSize = 0);
 
+#endif
     /**
      * Predict from model and pinyin dictionary for the last sentnce being type.
      */

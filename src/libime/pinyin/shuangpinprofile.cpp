@@ -17,7 +17,9 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <unordered_set>
+#endif
 #include <utility>
 #include <vector>
 #include <fcitx-utils/charutils.h>
@@ -317,6 +319,7 @@ public:
 
         if (correctionProfile != nullptr) {
             const auto &correctionMap = correctionProfile->correctionMap();
+#ifdef MIO_ENABLE_SMART_LEARNING
             const bool isSmart = correctionProfile->isSmart();
             std::unordered_set<std::string> exactSpInputs;
             if (isSmart) {
@@ -327,6 +330,7 @@ public:
                     }
                 }
             }
+#endif
             for (const auto &[input, pys] : spTable_) {
                 // Only apply correction on full shuangpin.
                 if (input.size() < 2) {
@@ -341,6 +345,7 @@ public:
                     std::string newInput = input;
                     for (auto sub : swap->second) {
                         newInput[i] = sub;
+#ifdef MIO_ENABLE_SMART_LEARNING
                         PinyinFuzzyFlags corrFlag = PinyinFuzzyFlag::Correction;
                         if (isSmart) {
                             if (exactSpInputs.contains(newInput)) {
@@ -353,17 +358,25 @@ public:
                                 corrFlag = PinyinFuzzyFlag::SmartCorrectionFar;
                             }
                         }
+#endif
                         for (const auto &x : pys) {
+#ifdef MIO_ENABLE_SMART_LEARNING
                             if (x.second.test(PinyinFuzzyFlag::CommonTypo) ||
                                 x.second.test(PinyinFuzzyFlag::AdvancedTypo)) {
                                 continue;
                             }
                             newEntries.emplace_back(newInput, x.first,
                                                     x.second | corrFlag);
+#else
+                            newEntries.emplace_back(
+                                newInput, x.first,
+                                x.second | PinyinFuzzyFlag::Correction);
+#endif
                         }
                         newInput[i] = chr;
                     }
                 }
+#ifdef MIO_ENABLE_SMART_LEARNING
                 if (isSmart && input.size() == 2 && input[0] != input[1]) {
                     std::string swapped{input[1], input[0]};
                     PinyinFuzzyFlags swapFlag =
@@ -380,6 +393,7 @@ public:
                                                 x.second | swapFlag);
                     }
                 }
+#endif
             }
         }
 

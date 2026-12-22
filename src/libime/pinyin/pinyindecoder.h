@@ -7,7 +7,9 @@
 #define _FCITX_LIBIME_PINYIN_PINYINDECODER_H_
 
 #include <memory>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <span>
+#endif
 #include <string>
 #include <string_view>
 #include <libime/core/decoder.h>
@@ -16,12 +18,16 @@
 #include <libime/core/segmentgraph.h>
 #include <libime/pinyin/libimepinyin_export.h>
 #include <libime/pinyin/pinyindictionary.h>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <libime/pinyin/pinyinpersonalprofile.h>
 #include <libime/pinyin/pinyintap.h>
+#endif
 
 namespace libime {
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 class PinyinIME;
+#endif
 class PinyinLatticeNodePrivate;
 
 class LIBIMEPINYIN_EXPORT PinyinLatticeNode : public LatticeNode {
@@ -33,11 +39,15 @@ public:
 
     const std::string &encodedPinyin() const;
     bool isCorrection() const;
+#ifdef MIO_ENABLE_SMART_LEARNING
     bool isSoftPhonology() const;
+#endif
     bool anyCorrectionOnPath() const;
+#ifdef MIO_ENABLE_SMART_LEARNING
     float corrCost() const;
     float latticePersonalBoost() const;
     std::span<const PinyinCorrectionOp> correctionOps() const;
+#endif
 
 private:
     std::unique_ptr<PinyinLatticeNodePrivate> d_ptr;
@@ -48,8 +58,10 @@ public:
     PinyinDecoder(const PinyinDictionary *dict, const LanguageModelBase *model)
         : Decoder(dict, model) {}
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     void setIME(const PinyinIME *ime) { ime_ = ime; }
 
+#endif
 protected:
     LatticeNode *createLatticeNodeImpl(const SegmentGraphBase &graph,
                                        const LanguageModelBase *model,
@@ -58,6 +70,7 @@ protected:
                                        const State &state, float cost,
                                        std::unique_ptr<LatticeNodeData> data,
                                        bool onlyPath) const override;
+#ifdef MIO_ENABLE_SMART_LEARNING
 
     bool isExactNode(const LatticeNode *node) const override;
     bool hasTransitionBonus() const override;
@@ -66,6 +79,7 @@ protected:
 
 private:
     const PinyinIME *ime_ = nullptr;
+#endif
 };
 } // namespace libime
 

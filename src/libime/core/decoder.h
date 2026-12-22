@@ -65,6 +65,7 @@ protected:
         return true;
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     virtual bool isExactNode(const LatticeNode * /*node*/) const {
         return true;
     }
@@ -76,6 +77,7 @@ protected:
         return 0.0F;
     }
 
+#endif
 private:
     std::unique_ptr<DecoderPrivate> d_ptr;
     FCITX_DECLARE_PRIVATE(Decoder);

@@ -11,14 +11,19 @@ set(LIBIME_PINYIN_HDRS
     shuangpindata.h
     shuangpinprofile.h
     pinyincorrectionprofile.h
-    pinyinpersonalprofile.h
-    pinyinhabits.h
-    pinyinliving.h
-    pinyinusertwin.h
-    pinyinsyllablefst.h
-    pinyintap.h
     ${CMAKE_CURRENT_BINARY_DIR}/libimepinyin_export.h
     )
+
+if(MIO_ENABLE_SMART_LEARNING)
+    list(APPEND LIBIME_PINYIN_HDRS
+        pinyinpersonalprofile.h
+        pinyinhabits.h
+        pinyinliving.h
+        pinyinusertwin.h
+        pinyinsyllablefst.h
+        pinyintap.h
+        )
+endif()
 
 set(LIBIME_PINYIN_SRCS
     pinyincontext.cpp
@@ -31,12 +36,17 @@ set(LIBIME_PINYIN_SRCS
     shuangpinprofile.cpp
     pinyinprediction.cpp
     pinyincorrectionprofile.cpp
-    pinyinpersonalprofile.cpp
-    pinyinhabits.cpp
-    pinyinliving.cpp
-    pinyinusertwin.cpp
-    pinyinsyllablefst.cpp
     )
+
+if(MIO_ENABLE_SMART_LEARNING)
+    list(APPEND LIBIME_PINYIN_SRCS
+        pinyinpersonalprofile.cpp
+        pinyinhabits.cpp
+        pinyinliving.cpp
+        pinyinusertwin.cpp
+        pinyinsyllablefst.cpp
+        )
+endif()
 
 ecm_setup_version(PROJECT
                   VARIABLE_PREFIX IMEPinyin
@@ -44,6 +54,9 @@ ecm_setup_version(PROJECT
 set(IMEPinyin_SOVERSION 0)
 
 add_library(IMEPinyin ${LIBIME_PINYIN_SRCS})
+if(MIO_ENABLE_SMART_LEARNING)
+    target_compile_definitions(IMEPinyin PUBLIC MIO_ENABLE_SMART_LEARNING)
+endif()
 set_target_properties(IMEPinyin PROPERTIES
                       VERSION ${IMEPinyin_VERSION}
                       SOVERSION ${IMEPinyin_SOVERSION}

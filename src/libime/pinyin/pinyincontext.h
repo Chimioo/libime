@@ -19,8 +19,10 @@
 #include <libime/core/languagemodel.h>
 #include <libime/core/lattice.h>
 #include <libime/pinyin/libimepinyin_export.h>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <libime/pinyin/pinyinpersonalprofile.h>
 #include <libime/pinyin/pinyintap.h>
+#endif
 #include "libime/core/historybigram.h"
 
 namespace libime {
@@ -35,9 +37,11 @@ public:
 
     void setUseShuangpin(bool sp);
     bool useShuangpin() const;
+#ifdef MIO_ENABLE_SMART_LEARNING
     void setSensitiveField(bool sensitive);
     bool sensitiveField() const;
     void clearBacktrackState();
+#endif
 
     void erase(size_t from, size_t to) override;
     void setCursor(size_t pos) override;
@@ -81,8 +85,10 @@ public:
      */
     void selectCustom(size_t inputLength, std::string_view segment,
                       std::string_view encodedPinyin = "");
+#ifdef MIO_ENABLE_SMART_LEARNING
     void selectPersonalPhrase(size_t inputLength, std::string_view word,
                               std::string_view encodedPinyin, bool scoped = false);
+#endif
 
     /// Whether the input is fully selected.
     bool selected() const;
@@ -192,6 +198,7 @@ public:
      * @return current context words with pinyin
      * @since 1.1.14
      */
+#ifdef MIO_ENABLE_SMART_LEARNING
     struct DisplayRerankSnapshot {
         bool valid = false;
         bool rerankChangedTop = false;
@@ -252,6 +259,7 @@ public:
     size_t candidateSelectLength(size_t idx) const;
     float effectiveExactProtectMargin() const;
 
+#endif
     std::vector<HistoryBigram::WordWithCode> contextWordsWithPinyin() const;
 
 protected:

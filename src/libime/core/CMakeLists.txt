@@ -75,6 +75,9 @@ ecm_setup_version(PROJECT
 set(IMECore_SOVERSION 0)
 
 add_library(IMECore ${LIBIME_SRCS})
+if(MIO_ENABLE_SMART_LEARNING)
+    target_compile_definitions(IMECore PUBLIC MIO_ENABLE_SMART_LEARNING)
+endif()
 set_target_properties(IMECore
                       PROPERTIES VERSION ${IMECore_VERSION}
                       SOVERSION ${IMECore_SOVERSION}

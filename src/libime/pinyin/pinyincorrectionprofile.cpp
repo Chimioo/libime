@@ -4,27 +4,38 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #include "pinyincorrectionprofile.h"
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <algorithm>
 #include <array>
 #include <cmath>
+#endif
 #include <cstddef>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <cstdint>
+#endif
 #include <memory>
 #include <string>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <string_view>
+#endif
 #include <unordered_map>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <unordered_set>
+#endif
 #include <utility>
 #include <vector>
 #include <fcitx-utils/macros.h>
 #include "pinyindata.h"
 #include "pinyinencoder.h"
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include "pinyintap.h"
+#endif
 
 namespace libime {
 
 namespace {
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 struct TransparentStringHash {
     using is_transparent = void;
     size_t operator()(std::string_view sv) const noexcept {
@@ -78,6 +89,12 @@ WeightedNeighborMap smartQwertyNeighbors() {
     return result;
 }
 
+#else
+/*
+ * Helper function to create mapping based on keyboard rows.
+ * Function assume that the key can only be corrected to the key adjcent to it.
+ */
+#endif
 std::unordered_map<char, std::vector<char>>
 mappingFromRows(const std::vector<std::string> &rows) {
     std::unordered_map<char, std::vector<char>> result;
@@ -101,19 +118,29 @@ getProfileMapping(BuiltinPinyinCorrectionProfile profile) {
     switch (profile) {
     case BuiltinPinyinCorrectionProfile::Qwerty:
         return mappingFromRows({"qwertyuiop", "asdfghjkl", "zxcvbnm"});
+#ifdef MIO_ENABLE_SMART_LEARNING
     case BuiltinPinyinCorrectionProfile::SmartQwerty:
         break;
+#endif
     }
+#ifndef MIO_ENABLE_SMART_LEARNING
+
+#endif
     return {};
 }
+#ifdef MIO_ENABLE_SMART_LEARNING
 
+#endif
 } // namespace
 
 class PinyinCorrectionProfilePrivate {
 public:
+#ifdef MIO_ENABLE_SMART_LEARNING
     bool isSmart_ = false;
+#endif
     PinyinMap pinyinMap_;
     std::unordered_map<char, std::vector<char>> correctionMap_;
+#ifdef MIO_ENABLE_SMART_LEARNING
     std::unordered_set<std::string, TransparentStringHash,
                        TransparentStringEqual>
         validExactPinyins_;
@@ -133,8 +160,10 @@ public:
             closeNeighborMask_[static_cast<size_t>(a - 'a')] |= bit;
         }
     }
+#endif
 };
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 namespace {
 void populateExactSet(
     std::unordered_set<std::string, TransparentStringHash,
@@ -150,8 +179,10 @@ void populateExactSet(
 }
 } // namespace
 
+#endif
 PinyinCorrectionProfile::PinyinCorrectionProfile(
     BuiltinPinyinCorrectionProfile profile)
+#ifdef MIO_ENABLE_SMART_LEARNING
     : d_ptr(std::make_unique<PinyinCorrectionProfilePrivate>()) {
     FCITX_D();
     populateExactSet(d->validExactPinyins_);
@@ -210,22 +241,34 @@ PinyinCorrectionProfile::PinyinCorrectionProfile(
         }
     }
 }
+#else
+    : PinyinCorrectionProfile(getProfileMapping(profile)) {}
+#endif
 
 PinyinCorrectionProfile::PinyinCorrectionProfile(
     const std::unordered_map<char, std::vector<char>> &mapping)
     : d_ptr(std::make_unique<PinyinCorrectionProfilePrivate>()) {
     FCITX_D();
+#ifdef MIO_ENABLE_SMART_LEARNING
     populateExactSet(d->validExactPinyins_);
+#endif
     d->correctionMap_ = mapping;
+#ifdef MIO_ENABLE_SMART_LEARNING
     for (const auto &[chr, neighbors] : mapping) {
         for (char sub : neighbors) {
             d->markNeighbor(chr, sub, true);
         }
     }
+#else
+    // Fill with the original pinyin map.
+#endif
     d->pinyinMap_ = getPinyinMapV2();
     if (mapping.empty()) {
         return;
     }
+#ifndef MIO_ENABLE_SMART_LEARNING
+    // Re-map all entry with the correction mapping.
+#endif
     std::vector<PinyinEntry> newEntries;
     for (const auto &item : d->pinyinMap_) {
         for (size_t i = 0; i < item.pinyin().size(); i++) {
@@ -261,6 +304,7 @@ PinyinCorrectionProfile::correctionMap() const {
     FCITX_D();
     return d->correctionMap_;
 }
+#ifdef MIO_ENABLE_SMART_LEARNING
 
 std::span<const SmartSyllableEntry>
 PinyinCorrectionProfile::smartTypoEntries(std::string_view pinyin) const {
@@ -315,4 +359,5 @@ bool PinyinCorrectionProfile::isSmart() const {
     return d->isSmart_;
 }
 
+#endif
 } // namespace libime

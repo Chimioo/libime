@@ -6,12 +6,18 @@
 
 #include "prediction.h"
 #include <algorithm>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <cmath>
+#endif
 #include <cstddef>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <cstdint>
+#endif
 #include <memory>
 #include <string>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <string_view>
+#endif
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -19,7 +25,9 @@
 #include "datrie.h"
 #include "historybigram.h"
 #include "languagemodel.h"
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include "userlanguagemodel.h"
+#endif
 
 namespace libime {
 
@@ -82,6 +90,7 @@ Prediction::predictWithScore(const State &state,
     if (!d->model_) {
         return {};
     }
+#ifdef MIO_ENABLE_SMART_LEARNING
     // Keep HistoryBigram quota bounded so one-off recent words cannot crowd out
     // fluent static LM continuations from the .predict trie.
     const size_t userBudget =
@@ -89,7 +98,12 @@ Prediction::predictWithScore(const State &state,
             ? std::min<size_t>(std::max<size_t>(realMaxSize / 3, 8), 16)
             : 0;
     const size_t staticBudget = realMaxSize * 2;
+#else
+    // Search more get less.
+    size_t maxSize = realMaxSize * 2;
+#endif
     std::unordered_set<std::string> words;
+#ifdef MIO_ENABLE_SMART_LEARNING
     std::unordered_set<std::string> staticWords;
     if (realMaxSize > 0) {
         words.reserve(userBudget + staticBudget);
@@ -99,6 +113,7 @@ Prediction::predictWithScore(const State &state,
     if (d->bigram_) {
         d->bigram_->fillPredict(words, sentence, userBudget);
     }
+#endif
 
     if (auto file = d->model_->languageModelFile()) {
         std::string search = "<unk>";
@@ -107,6 +122,7 @@ Prediction::predictWithScore(const State &state,
         }
         search += "|";
         const auto &trie = file->predictionTrie();
+#ifdef MIO_ENABLE_SMART_LEARNING
         // Scan beyond staticBudget and keep the highest-scoring trie entries
         // instead of stopping at UTF-8 lexicographically smallest words.
         const size_t scanLimit =
@@ -121,8 +137,14 @@ Prediction::predictWithScore(const State &state,
                               &scanned](DATrie<float>::value_type val,
                                         size_t len,
                                         DATrie<float>::position_type pos) {
+#else
+        trie.foreach(search, [&trie, &words,
+                              maxSize](DATrie<float>::value_type, size_t len,
+                                       DATrie<float>::position_type pos) {
+#endif
             std::string buf;
             trie.suffix(buf, len, pos);
+#ifdef MIO_ENABLE_SMART_LEARNING
             staticWords.insert(buf);
             if (!words.contains(buf)) {
                 if (staticBudget == 0) {
@@ -133,7 +155,13 @@ Prediction::predictWithScore(const State &state,
             }
             ++scanned;
             return scanLimit == 0 || scanned < scanLimit;
+#else
+            words.emplace(std::move(buf));
+
+            return maxSize <= 0 || words.size() < maxSize;
+#endif
         });
+#ifdef MIO_ENABLE_SMART_LEARNING
         if (staticBudget > 0 && !staticPool.empty()) {
             if (staticPool.size() > staticBudget) {
                 std::nth_element(
@@ -149,8 +177,10 @@ Prediction::predictWithScore(const State &state,
                 words.emplace(std::move(item.second));
             }
         }
+#endif
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     // Score predictions primarily by static LM conditional fluency instead of
     // UserLanguageModel::score (whose 0.36 historyWeight + 128-entry hot pool
     // would otherwise push any 1-hit recent bigram above fluent static words).
@@ -161,7 +191,14 @@ Prediction::predictWithScore(const State &state,
     const auto *userLm = dynamic_cast<const UserLanguageModel *>(d->model_);
     const State &evalState =
         (userLm && userLm->useOnlyUnigram()) ? d->model_->nullState() : state;
+#else
+    if (d->bigram_) {
+        d->bigram_->fillPredict(words, sentence, maxSize);
+    }
+
+#endif
     std::vector<std::pair<std::string, float>> temps;
+#ifdef MIO_ENABLE_SMART_LEARNING
     temps.reserve(words.size());
     for (const auto &word : words) {
         const bool fromStatic = staticWords.contains(word);
@@ -212,6 +249,11 @@ Prediction::predictWithScore(const State &state,
             continue;
         }
         temps.emplace_back(word, score);
+#else
+    for (auto word : words) {
+        auto score = d->model_->singleWordScore(state, word);
+        temps.emplace_back(std::move(word), score);
+#endif
     }
     std::sort(temps.begin(), temps.end(), [](auto &lhs, auto &rhs) {
         if (lhs.second != rhs.second) {

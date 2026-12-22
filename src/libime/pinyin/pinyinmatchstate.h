@@ -8,13 +8,17 @@
 
 #include <cstddef>
 #include <memory>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <span>
+#endif
 #include <unordered_set>
 #include <fcitx-utils/macros.h>
 #include <libime/pinyin/libimepinyin_export.h>
 #include <libime/pinyin/pinyinencoder.h>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <libime/pinyin/pinyinsyllablefst.h>
 #include <libime/pinyin/pinyintap.h>
+#endif
 
 namespace libime {
 
@@ -22,7 +26,9 @@ class PinyinMatchStatePrivate;
 class SegmentGraphNode;
 class ShuangpinProfile;
 class PinyinContext;
+#ifdef MIO_ENABLE_SMART_LEARNING
 class PinyinPersonalProfile;
+#endif
 
 // Provides caching mechanism used by PinyinContext.
 class LIBIMEPINYIN_EXPORT PinyinMatchState {
@@ -35,10 +41,12 @@ public:
     // Invalidate everything in the state.
     void clear();
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     // Invalidate graph-bound matched paths while preserving string-keyed
     // trie/match LRU caches across graph resets.
     void clearPaths();
 
+#endif
     // Invalidate a set of node, usually caused by the change of user input.
     void discardNode(const std::unordered_set<const SegmentGraphNode *> &node);
 
@@ -50,6 +58,7 @@ public:
     std::shared_ptr<const ShuangpinProfile> shuangpinProfile() const;
     std::shared_ptr<const PinyinCorrectionProfile> correctionProfile() const;
     size_t partialLongWordLimit() const;
+#ifdef MIO_ENABLE_SMART_LEARNING
     std::span<const PinyinTapHint> tapHints() const;
     const PinyinPersonalProfile *personalProfile() const;
     bool adaptiveCorrectionLearning() const;
@@ -57,6 +66,7 @@ public:
     void setPhoneticArcs(PhoneticEdgeArcMap arcs);
     void clearPhoneticArcs();
     const PhoneticEdgeArcMap &phoneticArcs() const;
+#endif
 
 private:
     std::unique_ptr<PinyinMatchStatePrivate> d_ptr;

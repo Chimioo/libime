@@ -7,7 +7,9 @@
 #define _FCITX_LIBIME_PINYIN_PINYINENCODER_H_
 
 #include <cstddef>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <span>
+#endif
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,13 +19,17 @@
 #include <fcitx-utils/macros.h>
 #include <libime/core/segmentgraph.h>
 #include <libime/pinyin/libimepinyin_export.h>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <libime/pinyin/pinyintap.h>
+#endif
 
 namespace libime {
 
 class ShuangpinProfile;
 class PinyinCorrectionProfile;
+#ifdef MIO_ENABLE_SMART_LEARNING
 class PinyinPersonalProfile;
+#endif
 
 enum class PinyinFuzzyFlag {
     None = 0,
@@ -71,6 +77,7 @@ enum class PinyinFuzzyFlag {
      * Enable matching for lower case single pinyin as English letter.
      */
     Letter = 1 << 21,
+#ifdef MIO_ENABLE_SMART_LEARNING
     /**
      * Smart keyboard correction for close neighbors (low penalty).
      *
@@ -105,6 +112,7 @@ enum class PinyinFuzzyFlag {
      * zero-initial syllable; restricted to multi-syllable dictionary words.
      */
     SmartCorrectionOmitInitialAmbiguous = 1 << 28,
+#endif
 };
 
 using PinyinFuzzyFlags = fcitx::Flags<PinyinFuzzyFlag>;
@@ -290,11 +298,13 @@ public:
     static SegmentGraph parseUserPinyin(std::string pinyin,
                                         const PinyinCorrectionProfile *profile,
                                         PinyinFuzzyFlags flags);
+#ifdef MIO_ENABLE_SMART_LEARNING
     static SegmentGraph parseUserPinyin(std::string pinyin,
                                         const PinyinCorrectionProfile *profile,
                                         PinyinFuzzyFlags flags,
                                         std::span<const PinyinTapHint> tapHints,
                                         const PinyinPersonalProfile *personal = nullptr);
+#endif
 
     static SegmentGraph parseUserShuangpin(std::string pinyin,
                                            const ShuangpinProfile &sp,

@@ -20,7 +20,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#ifdef MIO_ENABLE_SMART_LEARNING
 #include <unordered_map>
+#endif
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -41,7 +43,9 @@ using WordWithCodeView = HistoryBigram::WordWithCodeView;
 
 constexpr uint32_t historyBinaryFormatMagic = 0x000fc315;
 constexpr uint32_t historyBinaryFormatVersion = 0x4;
+#ifdef MIO_ENABLE_SMART_LEARNING
 constexpr uint32_t scopedHistoryVersion = 0x5;
+#endif
 constexpr char bigramSeparator = '\x01';
 constexpr char wordCodeSeparator = '\x02';
 
@@ -87,10 +91,14 @@ struct WeightedTrie {
 public:
     WeightedTrie() = default;
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     void clear() {
         trie_.clear();
         weightedSize_ = 0;
     }
+#else
+    void clear() { trie_.clear(); }
+#endif
 
     const TrieType &trie() const { return trie_; }
 
@@ -169,11 +177,15 @@ public:
                             }
                             std::string codeInTrie;
                             trie().suffix(codeInTrie, len, pos);
+#ifdef MIO_ENABLE_SMART_LEARNING
                             if (codeInTrie.ends_with(next.second) &&
                                 (codeInTrie.size() == next.second.size() ||
                                  codeInTrie[codeInTrie.size() -
                                             next.second.size() - 1] ==
                                      bigramSeparator)) {
+#else
+                            if (codeInTrie.ends_with(next.second)) {
+#endif
                                 result += value;
                             }
                             return true;
@@ -232,6 +244,7 @@ public:
 
     void fillPredict(std::unordered_set<std::string> &words,
                      std::string_view word, size_t maxSize) const {
+#ifdef MIO_ENABLE_SMART_LEARNING
         const size_t scanLimit =
             maxSize > 0 ? std::max<size_t>(maxSize * 12, 192) : 0;
         std::vector<std::pair<int32_t, std::string>> ranked;
@@ -239,10 +252,16 @@ public:
             ranked.reserve(std::min<size_t>(scanLimit, 192));
         }
         size_t scanned = 0;
+#endif
         trie_.foreach(word,
+#ifdef MIO_ENABLE_SMART_LEARNING
                       [this, &words, &ranked, maxSize, scanLimit,
                        &scanned](TrieType::value_type val, size_t len,
                                   TrieType::position_type pos) {
+#else
+                      [this, &words, maxSize](TrieType::value_type, size_t len,
+                                              TrieType::position_type pos) {
+#endif
                           std::string buf;
                           trie().suffix(buf, len, pos);
                           auto separatorPos = buf.find(wordCodeSeparator);
@@ -253,6 +272,7 @@ public:
                           if (buf == "<s>" || buf == "</s>") {
                               return true;
                           }
+#ifdef MIO_ENABLE_SMART_LEARNING
                           if (maxSize == 0) {
                               words.emplace(std::move(buf));
                               return true;
@@ -285,7 +305,11 @@ public:
         float weighted = 0.0F;
         int32_t raw = 0;
     };
+#else
+                          words.emplace(std::move(buf));
+#endif
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     void fillPredictWeighted(
         std::unordered_map<std::string, PredictAgg> &scores,
         std::string_view word, float poolWeight, size_t scanLimit) const {
@@ -308,6 +332,9 @@ public:
                           agg.raw += val;
                           ++scanned;
                           return scanLimit == 0 || scanned < scanLimit;
+#else
+                          return maxSize <= 0 || words.size() < maxSize;
+#endif
                       });
     }
 
@@ -499,6 +526,7 @@ public:
 
     size_t maxSize() const { return maxSize_; }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     std::list<std::vector<WordWithCode>>
     appendFrom(const HistoryBigramPool &other) {
         std::list<std::vector<WordWithCode>> evicted;
@@ -517,6 +545,7 @@ public:
         bigram_.fillPredictWeighted(scores, word, poolWeight, scanLimit);
     }
 
+#endif
     size_t realSize() const { return recent_.size(); }
 
     void forget(std::string_view word, std::string_view code) {
@@ -546,11 +575,15 @@ public:
             return false;
         }
         auto &latestSentence = recent_.front();
+#ifdef MIO_ENABLE_SMART_LEARNING
         // Bound appended mega-sentences so a continuous dictation/chat stream
         // cannot monopolize a Pool-0 slot indefinitely.
         constexpr size_t kMaxAppendedSentenceLen = 24;
         if (latestSentence.size() >= kMaxAppendedSentenceLen ||
             latestSentence.size() < context.size() ||
+#else
+        if (latestSentence.size() < context.size() ||
+#endif
             !std::ranges::equal(
                 context,
                 std::views::drop(latestSentence,
@@ -570,6 +603,7 @@ public:
         return true;
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     bool undoLatest(const std::vector<WordWithCode> &sentence) {
         if (recent_.empty() || sentence.empty()) {
             return false;
@@ -602,6 +636,7 @@ public:
         return false;
     }
 
+#endif
 private:
     template <typename R>
     void remove(const R &sentence) {
@@ -614,8 +649,10 @@ private:
                 decBigram(*iter, *next, delta);
             }
         }
+#ifdef MIO_ENABLE_SMART_LEARNING
         unigram_.decFreq({"<s>", ""}, delta);
         unigram_.decFreq({"</s>", ""}, delta);
+#endif
         decBigram({"<s>", ""}, sentence.front(), delta);
         decBigram(sentence.back(), {"</s>", ""}, delta);
     }
@@ -651,16 +688,25 @@ private:
 // And then we define alpha as p = 1 / (1 + alpha).
 class HistoryBigramPrivate {
 public:
+#ifdef MIO_ENABLE_SMART_LEARNING
     using Pools = std::vector<HistoryBigramPool>;
 
     void populateSentenceIn(Pools &targetPools, size_t startPoolIdx,
                             std::list<std::vector<WordWithCode>> popedSentence) {
         for (size_t i = startPoolIdx;
              !popedSentence.empty() && i < targetPools.size(); i++) {
+#else
+    void populateSentence(std::list<std::vector<WordWithCode>> popedSentence) {
+        for (size_t i = 1; !popedSentence.empty() && i < pools_.size(); i++) {
+#endif
             std::list<std::vector<WordWithCode>> nextSentences;
             while (!popedSentence.empty()) {
+#ifdef MIO_ENABLE_SMART_LEARNING
                 auto newPopedSentence =
                     targetPools[i].add(popedSentence.front());
+#else
+                auto newPopedSentence = pools_[i].add(popedSentence.front());
+#endif
                 popedSentence.pop_front();
                 nextSentences.splice(nextSentences.end(), newPopedSentence);
             }
@@ -668,10 +714,12 @@ public:
         }
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     void populateSentence(std::list<std::vector<WordWithCode>> popedSentence) {
         populateSentenceIn(pools_, 1, std::move(popedSentence));
     }
 
+#endif
     float unigramFreq(WordWithCodeView word) const {
         assert(pools_.size() == poolWeight_.size());
         float freq = 0;
@@ -698,6 +746,7 @@ public:
         return size;
     }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     float unigramMass() const {
         float mass = 0.0F;
         for (size_t i = 0; i < pools_.size(); i++) {
@@ -707,10 +756,12 @@ public:
         return mass;
     }
 
+#endif
     // A log probabilty.
     float unknown_ =
         std::log10(DEFAULT_LANGUAGE_MODEL_UNKNOWN_PROBABILITY_PENALTY);
     bool useOnlyUnigram_ = false;
+#ifdef MIO_ENABLE_SMART_LEARNING
     Pools pools_;
     std::string activeScope_;
     std::unordered_map<std::string, Pools> inactive_;
@@ -731,6 +782,9 @@ public:
             return p.realSize() == 0;
         });
     }
+#else
+    std::vector<HistoryBigramPool> pools_;
+#endif
     std::vector<float> poolWeight_;
 };
 
@@ -756,6 +810,7 @@ HistoryBigram::HistoryBigram()
 
 FCITX_DEFINE_DEFAULT_DTOR_AND_MOVE(HistoryBigram)
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 const std::string &HistoryBigram::scope() const {
     return d_ptr->activeScope_;
 }
@@ -798,6 +853,7 @@ void HistoryBigram::mergeScope(const std::string &source, const std::string &tar
     clearScope(source);
 }
 
+#endif
 void HistoryBigram::setUnknownPenalty(float unknown) {
     FCITX_D();
     d->unknown_ = unknown;
@@ -875,12 +931,19 @@ float HistoryBigram::scoreWithCode(WordWithCodeView prev,
     const float unigramWeight = 1.0F - bigramWeight;
     const float poolWeightHalf = d->poolWeight_[0] / 2.0F;
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     // Normalize unigrams by actual weighted token mass (at least nominal
     // unigramSize) so multi-word sentences don't over-inflate probabilities.
     const float unigramDenom =
         std::max(d->unigramSize(), d->unigramMass()) + poolWeightHalf;
     float pr = unigramWeight * d->unigramFreq(cur) / unigramDenom;
+#else
+    // add 0.5 to avoid div 0
+    float pr = unigramWeight * d->unigramFreq(cur) /
+               (d->unigramSize() + poolWeightHalf);
+#endif
     if (!d->useOnlyUnigram_) {
+#ifdef MIO_ENABLE_SMART_LEARNING
         float biWeighted = 0.0F;
         int32_t rawBi = 0;
         for (size_t i = 0; i < d->pools_.size(); ++i) {
@@ -898,6 +961,10 @@ float HistoryBigram::scoreWithCode(WordWithCodeView prev,
             pr += bigramWeight * biConf * biWeighted /
                   (d->unigramFreq(prev) + poolWeightHalf);
         }
+#else
+        pr += bigramWeight * d->bigramFreq(prev, cur) /
+              (d->unigramFreq(prev) + poolWeightHalf);
+#endif
     }
 
     pr = std::min<float>(pr, 1.0F);
@@ -917,10 +984,13 @@ void HistoryBigram::load(std::istream &in) {
         throw std::invalid_argument("Invalid history magic.");
     }
     throw_if_io_fail(unmarshall(in, version));
+#ifdef MIO_ENABLE_SMART_LEARNING
     const auto previous = d->activeScope_;
     clear();
     d->activeScope_.clear();
+#endif
     switch (version) {
+#ifdef MIO_ENABLE_SMART_LEARNING
     case scopedHistoryVersion:
         readZSTDCompressed(in, [d](std::istream &stream) {
             uint32_t count = 0;
@@ -935,6 +1005,7 @@ void HistoryBigram::load(std::istream &in) {
             }
         });
         break;
+#endif
     case 1:
         std::ranges::for_each(d->pools_ | std::views::take(2),
                               [&in](auto &pool) { pool.load(in); });
@@ -956,7 +1027,9 @@ void HistoryBigram::load(std::istream &in) {
     default:
         throw std::invalid_argument("Invalid history version.");
     }
+#ifdef MIO_ENABLE_SMART_LEARNING
     setScope(previous);
+#endif
 }
 
 void HistoryBigram::loadText(std::istream &in) {
@@ -967,6 +1040,7 @@ void HistoryBigram::loadText(std::istream &in) {
 void HistoryBigram::save(std::ostream &out) {
     FCITX_D();
     throw_if_io_fail(marshall(out, historyBinaryFormatMagic));
+#ifdef MIO_ENABLE_SMART_LEARNING
     if (!d->inactive_.empty() || !d->activeScope_.empty()) {
         throw_if_io_fail(marshall(out, scopedHistoryVersion));
         writeZSTDCompressed(out, [d](std::ostream &stream) {
@@ -981,6 +1055,7 @@ void HistoryBigram::save(std::ostream &out) {
         });
         return;
     }
+#endif
     throw_if_io_fail(marshall(out, historyBinaryFormatVersion));
 
     writeZSTDCompressed(out, [d](std::ostream &compressOut) {
@@ -989,6 +1064,7 @@ void HistoryBigram::save(std::ostream &out) {
     });
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 void HistoryBigram::saveLegacyV4(std::ostream &out) {
     FCITX_D();
     throw_if_io_fail(marshall(out, historyBinaryFormatMagic));
@@ -1018,6 +1094,7 @@ void HistoryBigram::saveLegacyV4(std::ostream &out) {
     });
 }
 
+#endif
 void HistoryBigram::dump(std::ostream &out) {
     FCITX_D();
     std::ranges::for_each(d->pools_,
@@ -1026,7 +1103,9 @@ void HistoryBigram::dump(std::ostream &out) {
 
 void HistoryBigram::clear() {
     FCITX_D();
+#ifdef MIO_ENABLE_SMART_LEARNING
     d->inactive_.clear();
+#endif
     std::ranges::for_each(d->pools_, std::mem_fn(&HistoryBigramPool::clear));
 }
 
@@ -1034,9 +1113,11 @@ void HistoryBigram::forget(std::string_view word) { forget(word, ""); }
 
 void HistoryBigram::forget(std::string_view word, std::string_view code) {
     FCITX_D();
+#ifdef MIO_ENABLE_SMART_LEARNING
     for (auto &[_, pools] : d->inactive_) {
         for (auto &pool : pools) pool.forget(word, code);
     }
+#endif
     std::ranges::for_each(
         d->pools_, [word, code](auto &pool) { pool.forget(word, code); });
 }
@@ -1055,6 +1136,7 @@ void HistoryBigram::fillPredict(std::unordered_set<std::string> &words,
         lookup = "<s>";
     }
     lookup += bigramSeparator;
+#ifdef MIO_ENABLE_SMART_LEARNING
     if (maxSize == 0) {
         std::ranges::for_each(
             d->pools_, [&words, &lookup](const HistoryBigramPool &pool) {
@@ -1105,6 +1187,12 @@ void HistoryBigram::fillPredict(std::unordered_set<std::string> &words,
     for (auto &item : ranked) {
         words.emplace(std::move(item.word));
     }
+#else
+    std::ranges::for_each(
+        d->pools_, [&words, &lookup, maxSize](const HistoryBigramPool &pool) {
+            pool.fillPredict(words, lookup, maxSize);
+        });
+#endif
 }
 
 bool HistoryBigram::containsBigram(std::string_view prev,
@@ -1167,9 +1255,11 @@ void HistoryBigram::addWithContext(const std::vector<WordWithCode> &context,
     }
 }
 
+#ifdef MIO_ENABLE_SMART_LEARNING
 bool HistoryBigram::undoLatest(const std::vector<WordWithCode> &sentence) {
     FCITX_D();
     return d->pools_[0].undoLatest(sentence);
 }
 
+#endif
 } // namespace libime

@@ -67,13 +67,17 @@ size_t SegmentGraph::check(const SegmentGraph &graph) const {
         q;
 
     q.emplace(&start(), &graph.start());
+#ifdef MIO_ENABLE_SMART_LEARNING
     std::unordered_set<const SegmentGraphNode *> visited;
+#endif
     while (!q.empty()) {
         auto [old, now] = q.top();
         q.pop();
+#ifdef MIO_ENABLE_SMART_LEARNING
         if (!visited.insert(old).second) {
             continue;
         }
+#endif
         do {
             assert(old->index() == now->index());
             if (old->nextSize() != now->nextSize()) {
@@ -94,9 +98,13 @@ size_t SegmentGraph::check(const SegmentGraph &graph) const {
             for (auto t : boost::combine(old->nexts(), now->nexts())) {
                 nold = &boost::get<0>(t);
                 nnow = &boost::get<1>(t);
+#ifdef MIO_ENABLE_SMART_LEARNING
                 if (!visited.contains(nold)) {
                     q.emplace(nold, nnow);
                 }
+#else
+                q.emplace(nold, nnow);
+#endif
             }
         } while (0);
     }

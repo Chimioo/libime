@@ -26,7 +26,11 @@ public:
         boost::unordered_map<K, std::pair<V, typename std::list<K>::iterator>,
                              H>;
 
+#ifdef MIO_ENABLE_SMART_LEARNING
     LRUCache(size_t sz = 256) : sz_(sz) {}
+#else
+    LRUCache(size_t sz = 80) : sz_(sz) {}
+#endif
 
     size_t size() const { return dict_.size(); }
 

@@ -138,8 +138,8 @@ float UserLanguageModel::score(const State &state, const WordNode &word,
     if (word.idx() == endSentence() && word.word().empty()) {
         const std::string_view prevW =
             prev ? std::string_view(prev->word()) : std::string_view{};
-        const std::string_view prevCode =
-            (prev && d->extractor_) ? d->extractor_(prev) : std::string_view{};
+        const std::string prevCode =
+            (prev && d->extractor_) ? d->extractor_(prev) : std::string{};
         userScore = d->history_.scoreWithCode({prevW, prevCode}, {"</s>", ""});
     } else if (d->extractor_) {
 #else

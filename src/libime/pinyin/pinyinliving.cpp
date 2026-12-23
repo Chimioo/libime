@@ -31,7 +31,7 @@ constexpr int32_t kModelMagic = 0x4D494F32; // "MIO2"
 constexpr int32_t kModelMagicV3 = 0x4D494F33; // "MIO3"
 constexpr uint32_t kUserMagic = 0x4D4C5632; // "MLV2"
 constexpr uint32_t kUserVersionV1 = 1;
-constexpr uint32_t kUserVersion = 5;
+constexpr uint32_t kUserVersion = 6;
 constexpr int kMaxSeqLen = 48;
 constexpr int kShortlistSize = 4096;
 constexpr int kRank = 16;
@@ -52,7 +52,10 @@ constexpr float kWarmupTokens = 2000.0F;
 constexpr float kMaxDeltaRatio = 0.55F;
 constexpr float kMaxL3LogitOffset = 1.25F;
 constexpr float kL3Lr = 0.004F;
-constexpr float kL3Decay = 0.9990F;
+constexpr float kL3StepReg = 0.99992F;
+constexpr float kL3HalfLifeDays = 45.0F;
+constexpr float kL3MultiDayHalfLifeDays = 120.0F;
+constexpr float kL2MergeCosine = 0.80F;
 constexpr float kL2SurpriseThresh = 0.35F;
 constexpr float kL2SimFloorZero = 0.56F;
 constexpr float kL2SimMidZero = 0.72F;
@@ -1253,11 +1256,32 @@ struct L2State {
     std::vector<uint8_t> active;
     std::vector<int64_t> commitId;
     std::vector<int32_t> ts;
+    std::vector<uint16_t> hits;
+    std::vector<uint16_t> distinctDays;
+    std::vector<int32_t> lastDay;
     std::vector<std::string> text;
     std::vector<std::string> pinyin;
     std::vector<std::string> initials;
     std::unordered_map<std::string, int, TransparentStrHash, TransparentStrEq>
         phraseCounts;
+
+    struct UndoSlot {
+        int64_t commitId = 0;
+        int slot = -1;
+        int prevSize = 0;
+        uint8_t prevActive = 0;
+        int32_t prevTargetId = -1;
+        int64_t prevCommitId = -1;
+        int32_t prevTs = 0;
+        uint16_t prevHits = 0;
+        uint16_t prevDistinctDays = 0;
+        int32_t prevLastDay = 0;
+        std::string prevText;
+        std::string prevPinyin;
+        std::string prevInitials;
+        std::vector<int8_t> prevKey;
+    };
+    std::deque<UndoSlot> undoLog;
 
     void init(int d) {
         dim = d;
@@ -1267,21 +1291,189 @@ struct L2State {
         active.assign(kL2Cap, 0);
         commitId.assign(kL2Cap, -1);
         ts.assign(kL2Cap, 0);
+        hits.assign(kL2Cap, 0);
+        distinctDays.assign(kL2Cap, 0);
+        lastDay.assign(kL2Cap, 0);
         text.assign(kL2Cap, {});
         pinyin.assign(kL2Cap, {});
         initials.assign(kL2Cap, {});
         phraseCounts.clear();
+        undoLog.clear();
     }
 
-    void observe(const float *q, const std::string &txt, int tid, float baseP,
-                 int64_t cid, const std::string &py,
-                 const std::string &inits = {}) {
+    void adjustPhraseCount(const std::string &w, int delta) {
+        if (w.empty() || delta == 0) {
+            return;
+        }
+        auto it = phraseCounts.find(w);
+        if (it == phraseCounts.end()) {
+            if (delta > 0) {
+                phraseCounts[w] = delta;
+            }
+            return;
+        }
+        it->second += delta;
+        if (it->second <= 0) {
+            phraseCounts.erase(it);
+        }
+    }
+
+    void recordSlotUndo(int64_t cid, int idx) {
+        if (cid <= 0 || idx < 0 || idx >= kL2Cap) {
+            return;
+        }
+        UndoSlot u;
+        u.commitId = cid;
+        u.slot = idx;
+        u.prevSize = size;
+        u.prevActive = active[idx];
+        u.prevTargetId = targetId[idx];
+        u.prevCommitId = commitId[idx];
+        u.prevTs = ts[idx];
+        u.prevHits = hits[idx];
+        u.prevDistinctDays = distinctDays[idx];
+        u.prevLastDay = lastDay[idx];
+        u.prevText = text[idx];
+        u.prevPinyin = pinyin[idx];
+        u.prevInitials = initials[idx];
+        u.prevKey.assign(keys.begin() + static_cast<size_t>(idx) * dim,
+                         keys.begin() + static_cast<size_t>(idx + 1) * dim);
+        undoLog.push_back(std::move(u));
+        while (undoLog.size() > 32) {
+            undoLog.pop_front();
+        }
+    }
+
+    int chooseSlot(int32_t curDay) {
+        if (size < kL2Cap) {
+            const int idx = size++;
+            ptr = size % kL2Cap;
+            return idx;
+        }
+        for (int i = 0; i < kL2Cap; ++i) {
+            if (!active[i]) {
+                return i;
+            }
+        }
+        // Utility-tiered eviction replacing pure FIFO: strongly protect
+        // multi-day & repeatedly merged episodes against single-day bursts.
+        int victim = 0;
+        float worstUtil = 1e30F;
+        for (int i = 0; i < kL2Cap; ++i) {
+            const float dayAge =
+                (curDay > 0 && lastDay[i] > 0 && curDay >= lastDay[i])
+                    ? static_cast<float>(curDay - lastDay[i])
+                    : static_cast<float>(std::max(0, step - ts[i])) / 250.0F;
+            const float h = static_cast<float>(std::max<uint16_t>(1U, hits[i]));
+            const float dd = static_cast<float>(
+                std::min<uint16_t>(30U, std::max<uint16_t>(1U, distinctDays[i])));
+            const float util = std::log1p(h) + 1.5F * dd - dayAge / 30.0F;
+            if (util < worstUtil ||
+                (util == worstUtil && ts[i] < ts[victim])) {
+                worstUtil = util;
+                victim = i;
+            }
+        }
+        ptr = (victim + 1) % kL2Cap;
+        return victim;
+    }
+
+    void insertQuantized(const int8_t *qq, const std::string &txt, int tid,
+                         int64_t cid, const std::string &py,
+                         const std::string &inits, uint16_t addHits,
+                         uint16_t addDays, int32_t curDay, bool recordUndo) {
         ++step;
         if (txt.empty()) {
             return;
         }
         const bool isOov = (tid <= 0);
+        constexpr float kScale = 1.0F / (127.0F * 127.0F);
+        // 1) In-place similarity merge with existing same-word episode (>= 0.80)
+        int bestIdx = -1;
+        float bestSim = kL2MergeCosine;
+        for (int i = 0; i < size; ++i) {
+            if (!active[i] || text[i] != txt) {
+                continue;
+            }
+            const int8_t *row = keys.data() + static_cast<size_t>(i) * dim;
+            const float sim = static_cast<float>(dotI8(row, qq, dim)) * kScale;
+            if (sim >= bestSim) {
+                bestSim = sim;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx >= 0) {
+            if (recordUndo) {
+                recordSlotUndo(cid, bestIdx);
+            }
+            int8_t *dst = keys.data() + static_cast<size_t>(bestIdx) * dim;
+            float norm2 = 1e-8F;
+            std::vector<float> blended(static_cast<size_t>(dim));
+            for (int j = 0; j < dim; ++j) {
+                blended[j] = 0.80F * static_cast<float>(dst[j]) +
+                             0.20F * static_cast<float>(qq[j]);
+                norm2 += blended[j] * blended[j];
+            }
+            const float inv = 127.0F / std::sqrt(norm2);
+            for (int j = 0; j < dim; ++j) {
+                dst[j] = static_cast<int8_t>(std::clamp(
+                    static_cast<int>(std::lrintf(blended[j] * inv)), -127, 127));
+            }
+            const uint16_t oldHits = hits[bestIdx];
+            hits[bestIdx] = static_cast<uint16_t>(std::min<uint32_t>(
+                65535U, static_cast<uint32_t>(oldHits) + addHits));
+            adjustPhraseCount(txt, static_cast<int>(hits[bestIdx] - oldHits));
+            if (curDay > 0 && lastDay[bestIdx] != curDay) {
+                distinctDays[bestIdx] = static_cast<uint16_t>(std::min<uint32_t>(
+                    255U, static_cast<uint32_t>(distinctDays[bestIdx]) +
+                              std::max<uint16_t>(1U, addDays)));
+                lastDay[bestIdx] = curDay;
+            } else if (addDays > distinctDays[bestIdx]) {
+                distinctDays[bestIdx] = addDays;
+            }
+            ts[bestIdx] = step;
+            commitId[bestIdx] = cid;
+            if (pinyin[bestIdx].empty() && !py.empty()) {
+                pinyin[bestIdx] = py;
+            }
+            if (initials[bestIdx].empty() && !inits.empty()) {
+                initials[bestIdx] = inits;
+            }
+            return;
+        }
+
+        // 2) Allocate free slot or evict lowest-utility victim
+        const int idx = chooseSlot(curDay);
+        if (recordUndo) {
+            recordSlotUndo(cid, idx);
+        }
+        if (active[idx] && !text[idx].empty()) {
+            adjustPhraseCount(text[idx],
+                              -static_cast<int>(std::max<uint16_t>(1U, hits[idx])));
+        }
+        std::copy_n(qq, dim, keys.data() + static_cast<size_t>(idx) * dim);
+        targetId[idx] = isOov ? -1 : tid;
+        active[idx] = 1;
+        commitId[idx] = cid;
+        ts[idx] = step;
+        hits[idx] = std::max<uint16_t>(1U, addHits);
+        distinctDays[idx] = std::max<uint16_t>(1U, addDays);
+        lastDay[idx] = curDay;
+        text[idx] = txt;
+        pinyin[idx] = py;
+        initials[idx] = inits;
+        adjustPhraseCount(txt, static_cast<int>(hits[idx]));
+    }
+
+    void observe(const float *q, const std::string &txt, int tid, float baseP,
+                 int64_t cid, const std::string &py,
+                 const std::string &inits = {}, uint64_t now = 0) {
+        if (txt.empty()) {
+            return;
+        }
+        const bool isOov = (tid <= 0);
         if (!isOov && baseP >= kL2SurpriseThresh) {
+            ++step;
             return;
         }
         float norm2 = 1e-8F;
@@ -1289,40 +1481,61 @@ struct L2State {
             norm2 += q[i] * q[i];
         }
         const float inv = 127.0F / std::sqrt(norm2);
-        const int idx = ptr;
-        if (active[idx] && !text[idx].empty()) {
-            auto it = phraseCounts.find(text[idx]);
-            if (it != phraseCounts.end() && --it->second <= 0) {
-                phraseCounts.erase(it);
-            }
-        }
-        int8_t *dst = keys.data() + static_cast<size_t>(idx) * dim;
+        std::vector<int8_t> qq(static_cast<size_t>(dim));
         for (int i = 0; i < dim; ++i) {
-            dst[i] = static_cast<int8_t>(
+            qq[i] = static_cast<int8_t>(
                 std::clamp(static_cast<int>(std::lrintf(q[i] * inv)), -127, 127));
         }
-        targetId[idx] = isOov ? -1 : tid;
-        active[idx] = 1;
-        commitId[idx] = cid;
-        ts[idx] = step;
-        text[idx] = txt;
-        pinyin[idx] = py;
-        initials[idx] = inits;
-        phraseCounts[txt]++;
-        ptr = (ptr + 1) % kL2Cap;
-        if (size < kL2Cap) {
-            ++size;
-        }
+        const int32_t curDay =
+            now > 0 ? static_cast<int32_t>(now / 86400ULL) : 0;
+        insertQuantized(qq.data(), txt, tid, cid, py, inits, 1, 1, curDay, true);
     }
 
     void undoCommit(int64_t cid) {
+        bool restoredFromLog = false;
+        while (!undoLog.empty() && undoLog.back().commitId == cid) {
+            auto u = std::move(undoLog.back());
+            undoLog.pop_back();
+            restoredFromLog = true;
+            const int i = u.slot;
+            if (i < 0 || i >= kL2Cap) {
+                continue;
+            }
+            if (active[i] && !text[i].empty()) {
+                adjustPhraseCount(text[i],
+                                  -static_cast<int>(std::max<uint16_t>(1U, hits[i])));
+            }
+            active[i] = u.prevActive;
+            targetId[i] = u.prevTargetId;
+            commitId[i] = u.prevCommitId;
+            ts[i] = u.prevTs;
+            hits[i] = u.prevHits;
+            distinctDays[i] = u.prevDistinctDays;
+            lastDay[i] = u.prevLastDay;
+            text[i] = std::move(u.prevText);
+            pinyin[i] = std::move(u.prevPinyin);
+            initials[i] = std::move(u.prevInitials);
+            if (static_cast<int>(u.prevKey.size()) == dim) {
+                std::copy_n(u.prevKey.data(), dim,
+                            keys.data() + static_cast<size_t>(i) * dim);
+            }
+            if (active[i] && !text[i].empty()) {
+                adjustPhraseCount(text[i],
+                                  static_cast<int>(std::max<uint16_t>(1U, hits[i])));
+            }
+            size = std::min(size, u.prevSize);
+        }
+        if (restoredFromLog) {
+            return;
+        }
         for (int i = 0; i < size; ++i) {
             if (active[i] && commitId[i] == cid) {
+                adjustPhraseCount(text[i],
+                                  -static_cast<int>(std::max<uint16_t>(1U, hits[i])));
                 active[i] = 0;
-                auto it = phraseCounts.find(text[i]);
-                if (it != phraseCounts.end() && --it->second <= 0) {
-                    phraseCounts.erase(it);
-                }
+                hits[i] = 0;
+                distinctDays[i] = 0;
+                lastDay[i] = 0;
                 text[i].clear();
                 pinyin[i].clear();
                 initials[i].clear();
@@ -1332,9 +1545,13 @@ struct L2State {
 
     void forget(std::string_view w) {
         phraseCounts.erase(std::string(w));
+        undoLog.clear();
         for (int i = 0; i < size; ++i) {
             if (active[i] && text[i] == w) {
                 active[i] = 0;
+                hits[i] = 0;
+                distinctDays[i] = 0;
+                lastDay[i] = 0;
                 text[i].clear();
                 pinyin[i].clear();
                 initials[i].clear();
@@ -1413,9 +1630,14 @@ struct L2State {
         float peak = -1e30F;
         std::vector<float> weights(hits.size());
         for (size_t i = 0; i < hits.size(); ++i) {
+            const int slot = hits[i].second;
             const float age =
-                static_cast<float>(std::max(0, step - ts[hits[i].second]));
-            weights[i] = hits[i].first * 14.0F - age / 20000.0F;
+                static_cast<float>(std::max(0, step - ts[slot]));
+            const float durabilityBonus = std::min(
+                1.5F,
+                0.25F * std::log1p(static_cast<float>(
+                            std::max<int>(0, static_cast<int>(this->hits[slot]) - 1))));
+            weights[i] = hits[i].first * 14.0F + durabilityBonus - age / 20000.0F;
             if (weights[i] > peak) {
                 peak = weights[i];
             }
@@ -1460,24 +1682,33 @@ struct L2State {
 };
 
 struct L3aState {
+    struct WordStability {
+        uint16_t distinctDays = 1;
+        int32_t lastDay = 0;
+    };
+
     int dModel = 192;
     int dEmb = 128;
     int seenTokens = 0;
     int updates = 0;
+    uint64_t lastDecaySec = 0;
     std::vector<float> A; // [kRank * dModel]
     std::vector<float> B; // [dEmb * kRank]
     std::vector<float> dU; // [dEmb]
     std::unordered_map<int, float> bUser;
     std::unordered_map<int, int> wordHits;
+    std::unordered_map<int, WordStability> wordDays;
 
     struct Snapshot {
         bool valid = false;
         int64_t commitId = 0;
         int seenTokens = 0;
         int prevUpdates = 0;
+        uint64_t prevLastDecaySec = 0;
         std::vector<float> A, B, dU;
-        // (wid, hadBias, prevBias, prevHits) for all words touched in this commit
-        std::vector<std::tuple<int, bool, float, int>> touchedWords;
+        // (wid, hadBias, prevBias, prevHits, hadDays, prevDays)
+        std::vector<std::tuple<int, bool, float, int, bool, WordStability>>
+            touchedWords;
     } undoSnap;
 
     void beginCommitSnapshot(int64_t cid) {
@@ -1485,6 +1716,7 @@ struct L3aState {
         undoSnap.commitId = cid;
         undoSnap.seenTokens = seenTokens;
         undoSnap.prevUpdates = updates;
+        undoSnap.prevLastDecaySec = lastDecaySec;
         undoSnap.A = A;
         undoSnap.B = B;
         undoSnap.dU = dU;
@@ -1502,10 +1734,18 @@ struct L3aState {
         }
         auto bit = bUser.find(wid);
         auto hit = wordHits.find(wid);
+        auto dit = wordDays.find(wid);
         undoSnap.touchedWords.emplace_back(
             wid, bit != bUser.end(),
             bit != bUser.end() ? bit->second : 0.0F,
-            hit != wordHits.end() ? hit->second : 0);
+            hit != wordHits.end() ? hit->second : 0,
+            dit != wordDays.end(),
+            dit != wordDays.end() ? dit->second : WordStability{0, 0});
+    }
+
+    uint16_t distinctDaysOf(int wid) const {
+        auto it = wordDays.find(wid);
+        return it != wordDays.end() ? it->second.distinctDays : 1U;
     }
 
     void evictWeakestBUser() {
@@ -1513,11 +1753,12 @@ struct L3aState {
             return;
         }
         auto victim = bUser.end();
-        float minAbs = 1e30F;
+        float minScore = 1e30F;
         for (auto it = bUser.begin(); it != bUser.end(); ++it) {
-            const float a = std::fabs(it->second);
-            if (a < minAbs) {
-                minAbs = a;
+            const float prot = (distinctDaysOf(it->first) >= 2U) ? 3.0F : 1.0F;
+            const float sc = std::fabs(it->second) * prot;
+            if (sc < minScore) {
+                minScore = sc;
                 victim = it;
             }
         }
@@ -1532,11 +1773,13 @@ struct L3aState {
         dEmb = de;
         seenTokens = 0;
         updates = 0;
+        lastDecaySec = 0;
         A.resize(static_cast<size_t>(kRank) * dm);
         B.assign(static_cast<size_t>(de) * kRank, 0.0F);
         dU.assign(static_cast<size_t>(de), 0.0F);
         bUser.clear();
         wordHits.clear();
+        wordDays.clear();
         undoSnap = {};
         const float scale = 1.0F / std::sqrt(static_cast<float>(dm));
         uint32_t st = 374U;
@@ -1609,16 +1852,53 @@ struct L3aState {
     }
 
     // Closed-form online CE gradient step using Top-64 + target softmax expectation!
+    // Uses wall-clock 45-day half-life decay + ultra-gentle step regularization +
+    // multi-day stability damping to prevent catastrophic forgetting during topic bursts.
     void onlineStep(const ModelData &m, const float *h, const float *qBase,
-                    int targetId) {
+                    int targetId, uint64_t now = 0) {
         if (targetId < 0 || targetId >= m.unkId) {
             return;
         }
         recordTouchedWordForUndo(targetId);
 
+        if (now > 0) {
+            if (lastDecaySec == 0) {
+                lastDecaySec = now;
+            } else if (now > lastDecaySec && now - lastDecaySec >= 3600ULL) {
+                const float elapsedDays =
+                    static_cast<float>(now - lastDecaySec) / 86400.0F;
+                const float timeFactor =
+                    std::exp2(-elapsedDays / kL3HalfLifeDays);
+                const float multiDayFactor =
+                    std::exp2(-elapsedDays / kL3MultiDayHalfLifeDays);
+                const float aTimeFactor =
+                    1.0F - (1.0F - timeFactor) * warmupGain();
+                for (float &v : A) v *= aTimeFactor;
+                for (float &v : B) v *= timeFactor;
+                for (float &v : dU) v *= timeFactor;
+                for (auto &[wid, val] : bUser) {
+                    recordTouchedWordForUndo(wid);
+                    val *= (distinctDaysOf(wid) >= 2U) ? multiDayFactor
+                                                       : timeFactor;
+                }
+                lastDecaySec = now;
+            }
+        }
+
         ++seenTokens;
         ++updates;
         wordHits[targetId]++;
+        if (now > 0) {
+            const int32_t curDay = static_cast<int32_t>(now / 86400ULL);
+            auto dit = wordDays.find(targetId);
+            if (dit == wordDays.end()) {
+                wordDays[targetId] = WordStability{1U, curDay};
+            } else if (dit->second.lastDay != curDay) {
+                dit->second.distinctDays = static_cast<uint16_t>(
+                    std::min<uint32_t>(255U, dit->second.distinctDays + 1U));
+                dit->second.lastDay = curDay;
+            }
+        }
 
         std::vector<float> qAdapt(static_cast<size_t>(dEmb));
         adaptQuery(h, qBase, qAdapt.data());
@@ -1719,13 +1999,13 @@ struct L3aState {
             for (int i = 0; i < dEmb; ++i) {
                 float &bRef = B[static_cast<size_t>(i) * kRank + r];
                 g += bRef * gq[i];
-                bRef = bRef * kL3Decay - gq[i] * mid[r];
+                bRef = bRef * kL3StepReg - gq[i] * mid[r];
             }
             gMid[r] = g;
         }
         // Scale A's weight decay by warmupGain so random projection A does NOT
         // collapse toward zero during the 2000-token cold-start warmup while B~0!
-        const float aDecay = 1.0F - (1.0F - kL3Decay) * wg;
+        const float aDecay = 1.0F - (1.0F - kL3StepReg) * wg;
         for (int r = 0; r < kRank; ++r) {
             float *ar = A.data() + static_cast<size_t>(r) * dModel;
             for (int j = 0; j < dModel; ++j) {
@@ -1733,7 +2013,7 @@ struct L3aState {
             }
         }
         for (int i = 0; i < dEmb; ++i) {
-            dU[i] = dU[i] * kL3Decay - gq[i];
+            dU[i] = dU[i] * kL3StepReg - gq[i];
         }
 
         // Update sparse personal word bias (bounded, evicts weakest at 4,096)
@@ -1742,8 +2022,8 @@ struct L3aState {
         }
         {
             float &bt = bUser[targetId];
-            bt = std::clamp(bt * kL3Decay + lr * 1.5F * (1.0F - pTarget), -2.5F,
-                            2.5F);
+            bt = std::clamp(bt * kL3StepReg + lr * 1.5F * (1.0F - pTarget),
+                            -2.5F, 2.5F);
         }
         for (const auto &[wRaw, wid] : top) {
             if (wid == targetId) {
@@ -1752,9 +2032,11 @@ struct L3aState {
             auto it = bUser.find(wid);
             if (it != bUser.end()) {
                 recordTouchedWordForUndo(wid);
+                const float damp = (distinctDaysOf(wid) >= 2U) ? 0.35F : 1.0F;
+                const float stepReg = 1.0F - (1.0F - kL3StepReg) * damp;
                 it->second = std::clamp(
-                    it->second * kL3Decay - lr * 1.2F * (wRaw * invS), -2.5F,
-                    2.5F);
+                    it->second * stepReg - lr * 1.2F * damp * (wRaw * invS),
+                    -2.5F, 2.5F);
             }
         }
     }
@@ -1768,10 +2050,11 @@ struct L3aState {
         }
         seenTokens = undoSnap.seenTokens;
         updates = undoSnap.prevUpdates;
+        lastDecaySec = undoSnap.prevLastDecaySec;
         A = std::move(undoSnap.A);
         B = std::move(undoSnap.B);
         dU = std::move(undoSnap.dU);
-        for (const auto &[wid, hadBias, prevBias, prevHits] :
+        for (const auto &[wid, hadBias, prevBias, prevHits, hadDays, prevDays] :
              undoSnap.touchedWords) {
             if (prevHits == 0) {
                 wordHits.erase(wid);
@@ -1783,6 +2066,11 @@ struct L3aState {
             } else {
                 bUser[wid] = prevBias;
             }
+            if (!hadDays) {
+                wordDays.erase(wid);
+            } else {
+                wordDays[wid] = prevDays;
+            }
         }
         undoSnap.touchedWords.clear();
         undoSnap.valid = false;
@@ -1792,11 +2080,12 @@ struct L3aState {
     void forgetWordId(int wid) {
         bUser.erase(wid);
         wordHits.erase(wid);
+        wordDays.erase(wid);
     }
 
     size_t approxBytes() const {
         return (A.size() + B.size() + dU.size()) * sizeof(float) +
-               bUser.size() * 24 + wordHits.size() * 16;
+               bUser.size() * 24 + wordHits.size() * 16 + wordDays.size() * 16;
     }
 };
 
@@ -2967,11 +3256,11 @@ struct PinyinLivingModel::Impl {
                     prediction_filter::isHighEntropyFunctionWord(kv.words.back());
                 if (!fnCtxTail || kv.words.size() >= 3) {
                     st.l2.observe(kv.lastQ.data(), w, isInVocab ? wid : -1, p0,
-                                  cid, segStripPy, segInits);
+                                  cid, segStripPy, segInits, ctx.now);
                 }
                 if (isInVocab) {
                     st.l3a.onlineStep(*m, kv.lastH.data(), kv.lastQ.data(),
-                                      wid);
+                                      wid, ctx.now);
                 }
             }
             // Advance KV-Cache with the committed token!
@@ -4409,7 +4698,7 @@ void PinyinLivingModel::mergeApp(std::string_view fromApp,
                     dst.l1.phrasePinyin[w] = py;
                 }
             }
-            // 2) Merge L2 active episodes (chronological order) if dims match
+            // 2) Merge L2 active episodes via similarity-merge & utility eviction
             if (src.l2.dim == dst.l2.dim && src.l2.size > 0) {
                 const int startIdx =
                     (src.l2.size == kL2Cap) ? src.l2.ptr : 0;
@@ -4418,34 +4707,17 @@ void PinyinLivingModel::mergeApp(std::string_view fromApp,
                     if (!src.l2.active[i] || src.l2.text[i].empty()) {
                         continue;
                     }
-                    const int dIdx = dst.l2.ptr;
-                    if (dst.l2.active[dIdx] && !dst.l2.text[dIdx].empty()) {
-                        auto pit = dst.l2.phraseCounts.find(dst.l2.text[dIdx]);
-                        if (pit != dst.l2.phraseCounts.end() &&
-                            --pit->second <= 0) {
-                            dst.l2.phraseCounts.erase(pit);
-                        }
-                    }
-                    std::copy_n(
+                    const std::string initStr =
+                        (i < static_cast<int>(src.l2.initials.size()))
+                            ? src.l2.initials[i]
+                            : std::string{};
+                    dst.l2.insertQuantized(
                         src.l2.keys.data() + static_cast<size_t>(i) * src.l2.dim,
-                        src.l2.dim,
-                        dst.l2.keys.data() +
-                            static_cast<size_t>(dIdx) * dst.l2.dim);
-                    dst.l2.targetId[dIdx] = src.l2.targetId[i];
-                    dst.l2.active[dIdx] = 1;
-                    dst.l2.commitId[dIdx] = -1;
-                    dst.l2.ts[dIdx] = ++dst.l2.step;
-                    dst.l2.text[dIdx] = src.l2.text[i];
-                    dst.l2.pinyin[dIdx] = src.l2.pinyin[i];
-                    if (dst.l2.initials.size() == dst.l2.text.size() &&
-                        i < static_cast<int>(src.l2.initials.size())) {
-                        dst.l2.initials[dIdx] = src.l2.initials[i];
-                    }
-                    dst.l2.phraseCounts[dst.l2.text[dIdx]]++;
-                    dst.l2.ptr = (dst.l2.ptr + 1) % kL2Cap;
-                    if (dst.l2.size < kL2Cap) {
-                        ++dst.l2.size;
-                    }
+                        src.l2.text[i], src.l2.targetId[i], -1,
+                        src.l2.pinyin[i], initStr,
+                        std::max<uint16_t>(1U, src.l2.hits[i]),
+                        std::max<uint16_t>(1U, src.l2.distinctDays[i]),
+                        src.l2.lastDay[i], false);
                 }
             }
             // 3) Merge L3a weights (token-weighted blend) if dims match
@@ -4466,6 +4738,8 @@ void PinyinLivingModel::mergeApp(std::string_view fromApp,
                 }
                 dst.l3a.seenTokens = totalTok;
                 dst.l3a.updates += src.l3a.updates;
+                dst.l3a.lastDecaySec =
+                    std::max(dst.l3a.lastDecaySec, src.l3a.lastDecaySec);
                 for (const auto &[wid, val] : src.l3a.bUser) {
                     if (dst.l3a.bUser.size() >= kMaxL3aBUser &&
                         !dst.l3a.bUser.contains(wid)) {
@@ -4476,6 +4750,13 @@ void PinyinLivingModel::mergeApp(std::string_view fromApp,
                 }
                 for (const auto &[wid, cnt] : src.l3a.wordHits) {
                     dst.l3a.wordHits[wid] += cnt;
+                }
+                for (const auto &[wid, ws] : src.l3a.wordDays) {
+                    auto &dw = dst.l3a.wordDays[wid];
+                    dw.distinctDays = static_cast<uint16_t>(std::min<uint32_t>(
+                        255U, std::max<uint32_t>(dw.distinctDays,
+                                                 ws.distinctDays)));
+                    dw.lastDay = std::max(dw.lastDay, ws.lastDay);
                 }
                 dst.l3a.undoSnap.valid = false;
             }
@@ -4681,6 +4962,29 @@ bool PinyinLivingModel::saveUserState(std::ostream &out) const {
                     if (!writePod(out, p.tail[j])) return false;
             }
         }
+        // v6 anti-forgetting metadata (append-only at end of scope so v2..v5
+        // binary prefix compatibility stays strictly preserved):
+        // 1) L2 per-active-slot durability (hits, distinctDays, lastDay)
+        if (!writePod(out, nActive)) return false;
+        for (int k = 0; k < st.l2.size; ++k) {
+            const int i = (startIdx + k) % st.l2.size;
+            if (!st.l2.active[i]) continue;
+            if (!writePod(out, st.l2.hits[i]) ||
+                !writePod(out, st.l2.distinctDays[i]) ||
+                !writePod(out, st.l2.lastDay[i])) {
+                return false;
+            }
+        }
+        // 2) L3a wall-clock decay timestamp + word stability
+        if (!writePod(out, st.l3a.lastDecaySec)) return false;
+        const uint32_t nDays = static_cast<uint32_t>(st.l3a.wordDays.size());
+        if (!writePod(out, nDays)) return false;
+        for (const auto &[wid, ws] : st.l3a.wordDays) {
+            if (!writePod(out, wid) || !writePod(out, ws.distinctDays) ||
+                !writePod(out, ws.lastDay)) {
+                return false;
+            }
+        }
     }
     return static_cast<bool>(out.flush());
 }
@@ -4796,8 +5100,11 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
                     return false;
                 }
             }
+            st.l2.hits[i] = 1;
+            st.l2.distinctDays[i] = 1;
+            st.l2.lastDay[i] = 0;
             st.l2.active[i] = 1;
-            st.l2.phraseCounts[st.l2.text[i]]++;
+            st.l2.adjustPhraseCount(st.l2.text[i], 1);
         }
         st.l2.size = static_cast<int>(nActive);
         st.l2.ptr = static_cast<int>(nActive) % kL2Cap;
@@ -4914,6 +5221,43 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
                 if (b.size() >= Continuations::capacity) return false;
                 b.push_back(p);
             }
+        }
+        if (ver >= 6) {
+            uint32_t nL2Meta = 0;
+            if (!readPod(in, nL2Meta) || nL2Meta != nActive) {
+                return false;
+            }
+            st.l2.phraseCounts.clear();
+            for (uint32_t i = 0; i < nL2Meta; ++i) {
+                if (!readPod(in, st.l2.hits[i]) ||
+                    !readPod(in, st.l2.distinctDays[i]) ||
+                    !readPod(in, st.l2.lastDay[i])) {
+                    return false;
+                }
+                if (st.l2.hits[i] == 0) st.l2.hits[i] = 1;
+                if (st.l2.distinctDays[i] == 0) st.l2.distinctDays[i] = 1;
+                st.l2.adjustPhraseCount(st.l2.text[i],
+                                        static_cast<int>(st.l2.hits[i]));
+            }
+            if (!readPod(in, st.l3a.lastDecaySec)) {
+                return false;
+            }
+            uint32_t nDays = 0;
+            if (!readPod(in, nDays) || nDays > 32768) {
+                return false;
+            }
+            for (uint32_t i = 0; i < nDays; ++i) {
+                int wid = 0;
+                L3aState::WordStability ws{};
+                if (!readPod(in, wid) || !readPod(in, ws.distinctDays) ||
+                    !readPod(in, ws.lastDay)) {
+                    return false;
+                }
+                if (ws.distinctDays == 0) ws.distinctDays = 1;
+                st.l3a.wordDays[wid] = ws;
+            }
+        } else {
+            st.l3a.lastDecaySec = st.lastTouch;
         }
         if (!loaded.emplace(std::move(key), std::move(st)).second) return false;
     }

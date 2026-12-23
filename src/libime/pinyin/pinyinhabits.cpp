@@ -246,11 +246,16 @@ struct Entry {
         votes += 1u << shift;
     }
     bool durable() const { return hits >= 2; }
+    bool longTerm() const {
+        return durable() && (distinctDays >= 2 || hits >= 6);
+    }
+    float stableDecayDays() const {
+        return distinctDays >= 3 ? 90.f : (distinctDays == 2 ? 60.f : 14.f);
+    }
     float strength(uint64_t now) const {
         const float days = static_cast<float>(age(now, updated)) / day;
         return recent * std::exp(-days / 2.0f) * 0.35f +
-               std::log1p(stable *
-                          std::exp(-days / (distinctDays >= 3 ? 90.f : 14.f))) -
+               std::log1p(stable * std::exp(-days / stableDecayDays())) -
                rejection * std::exp(-days / 3.f);
     }
     void add(const Context &ctx, bool explicitChoice, Scene topic = Scene::None) {
@@ -262,8 +267,7 @@ struct Entry {
         const float gain = explicitChoice ? 0.65f : 1.f;
         recent = std::min(4.f, recent * std::exp(-days / 2.f) + gain);
         stable = std::min(
-            24.f, stable * std::exp(-days / (distinctDays >= 3 ? 90.f : 14.f)) +
-                      gain);
+            24.f, stable * std::exp(-days / stableDecayDays()) + gain);
         rejection = std::max(0.f, rejection * std::exp(-days / 3.f) - 0.65f);
         if (lastDay != ctx.day || !hits) {
             distinctDays = std::min(255, distinctDays + 1);
@@ -505,7 +509,10 @@ struct PinyinHabitMemory::Impl {
             for (const auto &[key, list] : table) {
                 for (size_t i = 0; i < list.size(); ++i) {
                     const auto &e = list[i];
-                    const int tier = e.durable() ? 2 : (e.composite ? 0 : 1);
+                    const int tier = e.longTerm()
+                                         ? 3
+                                         : (e.durable() ? 2
+                                                        : (e.composite ? 0 : 1));
                     victims.push_back({tier, e.strength(now), key, i});
                 }
             }
@@ -580,7 +587,11 @@ struct PinyinHabitMemory::Impl {
         const size_t cap = entry.before.empty() ? 96 : 24;
         if (list.size() >= cap) {
             auto weak = std::ranges::min_element(
-                list, {}, [&](const Entry &e) { return e.strength(ctx.now); });
+                list, {}, [&](const Entry &e) {
+                    const int tier =
+                        e.longTerm() ? 2 : (e.durable() ? 1 : 0);
+                    return std::pair<int, float>{tier, e.strength(ctx.now)};
+                });
             if (key.second.front() == 'A') markChanged(scope);
             list.erase(weak);
             --total;

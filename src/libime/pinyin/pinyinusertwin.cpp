@@ -1598,6 +1598,10 @@ struct PinyinUserTwin::Impl {
     mutable FastStringMap<std::vector<std::string>> jianpinIndex;
     mutable bool jianpinIndexDirty = true;
 
+    static bool isDurableHpyp(const HpypEntry &he) {
+        return (he.distinctDays >= 2 && he.count >= 2.0F) || he.count >= 6.0F;
+    }
+
     void ensureJianpinIndex() const {
         if (!jianpinIndexDirty) {
             return;
@@ -1605,7 +1609,7 @@ struct PinyinUserTwin::Impl {
         jianpinIndexDirty = false;
         jianpinIndex.clear();
         for (const auto &[word, he] : memory().words) {
-            if ((he.count < 3.0F && he.distinctDays < 2) ||
+            if (!isDurableHpyp(he) ||
                 he.pinyin.empty() || !containsHan(word)) {
                 continue;
             }
@@ -4709,7 +4713,7 @@ void PinyinUserTwin::observeCommit(const CommitObservation &obs) {
         if (!isNew) {
             he.burst *= std::exp(-static_cast<float>(gap) / 600.0F);
         }
-        const bool wasDurable = (he.count >= 3.0F || he.distinctDays >= 2);
+        const bool wasDurable = Impl::isDurableHpyp(he);
         const bool hadPinyin = !he.pinyin.empty();
         const float gain = obs.displayedRank > 0 ? 1.25F : 1.0F;
         const float oldCount = he.count;
@@ -4717,7 +4721,7 @@ void PinyinUserTwin::observeCommit(const CommitObservation &obs) {
         he.burst = std::min(8.0F, he.burst + gain);
         const float actualGain = he.count - oldCount;
         memory.count += actualGain;
-        if (isNew || he.lastDay != day || gap >= 300) {
+        if (isNew || he.lastDay != day || gap >= 1800) {
             const float oldTables = he.tables;
             he.tables = std::min(255.0F, he.tables + 1.0F);
             const float tabGain = he.tables - oldTables;
@@ -4732,7 +4736,7 @@ void PinyinUserTwin::observeCommit(const CommitObservation &obs) {
         if (he.pinyin.empty() && !py.empty()) {
             he.pinyin = std::string(py);
         }
-        const bool isDurable = (he.count >= 3.0F || he.distinctDays >= 2);
+        const bool isDurable = Impl::isDurableHpyp(he);
         if (isDurable && (!wasDurable || (!hadPinyin && !he.pinyin.empty()))) {
             d->jianpinIndexDirty = true;
         }
@@ -4746,8 +4750,12 @@ void PinyinUserTwin::observeCommit(const CommitObservation &obs) {
         for (const auto &[scope, m] : d->memories) {
             for (const auto &[word, v] : m.words) {
                 const float ageD = static_cast<float>(ageSec(now, v.lastSec)) / kDaySec;
-                order.push_back({scope, word, (v.tables * 1.5F + std::log1p(v.count)) *
-                                              std::exp(-ageD / 60.0F)});
+                const float decayTau = v.distinctDays >= 2 ? 120.0F : 30.0F;
+                order.push_back(
+                    {scope, word,
+                     (static_cast<float>(std::min(v.distinctDays, 30)) * 2.5F +
+                      v.tables * 1.5F + std::log1p(v.count)) *
+                         std::exp(-ageD / decayTau)});
             }
         }
         const size_t drop = order.size() - (kMaxHpypWords * 7 / 8);
@@ -6470,7 +6478,7 @@ PinyinUserTwin::proactiveJianpinMatches(std::string_view rawInput,
             continue;
         }
         const auto &he = hit->second;
-        if ((he.count < 3.0F && he.distinctDays < 2) || he.pinyin.empty()) {
+        if (!Impl::isDurableHpyp(he) || he.pinyin.empty()) {
             continue;
         }
         const float ageDays =
@@ -6509,7 +6517,7 @@ PinyinUserTwin::durableOpenerCandidates(uint8_t timeBand,
     std::vector<std::pair<std::string, float>> scored;
     for (const auto &[w, he] : d->memory().words) {
         const bool durable =
-            (he.count >= 3.0F && he.distinctDays >= 2) || he.count >= 5.0F;
+            (he.count >= 3.0F && he.distinctDays >= 2) || he.count >= 6.0F;
         if (!durable || he.dismissedOpener || !containsHan(w) ||
             isCommonStopword(w)) {
             continue;

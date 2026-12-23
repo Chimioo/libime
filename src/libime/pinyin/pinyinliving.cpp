@@ -46,6 +46,8 @@ constexpr size_t kMaxL1Followers = 16;
 constexpr size_t kMaxL1WordClauses = 16384;
 constexpr size_t kMaxL1PhrasePinyin = 4096;
 constexpr size_t kMaxL3aBUser = 4096;
+constexpr size_t kMaxL3aWordStats = 8192;
+constexpr size_t kMaxBlockedWords = 4096;
 
 // v2 dev-calibrated parameters (verified on held-out test & cold-start curve)
 constexpr float kWarmupTokens = 2000.0F;
@@ -1748,6 +1750,46 @@ struct L3aState {
         return it != wordDays.end() ? it->second.distinctDays : 1U;
     }
 
+    void enforceWordStatsCap() {
+        auto pruneMap = [&](auto &map) {
+            if (map.size() <= kMaxL3aWordStats) {
+                return;
+            }
+            const size_t target = kMaxL3aWordStats * 7 / 8;
+            struct Victim {
+                int wid;
+                float score;
+            };
+            std::vector<Victim> victims;
+            victims.reserve(map.size());
+            for (const auto &[wid, _] : map) {
+                if (bUser.contains(wid)) {
+                    continue;
+                }
+                auto hitIt = wordHits.find(wid);
+                const float h =
+                    hitIt != wordHits.end() ? static_cast<float>(hitIt->second) : 0.0F;
+                const float dd = static_cast<float>(distinctDaysOf(wid));
+                victims.push_back({wid, dd * 4.0F + std::log1p(std::max(0.0F, h))});
+            }
+            if (victims.empty() || map.size() <= target) {
+                return;
+            }
+            const size_t drop = std::min(victims.size(), map.size() - target);
+            std::nth_element(victims.begin(),
+                             victims.begin() + static_cast<ptrdiff_t>(drop),
+                             victims.end(),
+                             [](const Victim &a, const Victim &b) {
+                                 return a.score < b.score;
+                             });
+            for (size_t i = 0; i < drop; ++i) {
+                map.erase(victims[i].wid);
+            }
+        };
+        pruneMap(wordHits);
+        pruneMap(wordDays);
+    }
+
     void evictWeakestBUser() {
         if (bUser.size() < kMaxL3aBUser) {
             return;
@@ -1898,6 +1940,10 @@ struct L3aState {
                     std::min<uint32_t>(255U, dit->second.distinctDays + 1U));
                 dit->second.lastDay = curDay;
             }
+        }
+        if (wordHits.size() > kMaxL3aWordStats ||
+            wordDays.size() > kMaxL3aWordStats) {
+            enforceWordStatsCap();
         }
 
         std::vector<float> qAdapt(static_cast<size_t>(dEmb));
@@ -2853,7 +2899,46 @@ struct PinyinLivingModel::Impl {
     mutable bool reconciledWithModel = false;
     std::unordered_set<std::string, TransparentStrHash, TransparentStrEq>
         blockedWords;
+    std::deque<std::string> blockedWordsOrder;
     mutable std::unordered_map<ScopeKey, ScopeState, ScopeKeyHash> scopes;
+
+    void addBlockedWord(std::string_view word) {
+        if (word.empty() || blockedWords.contains(word)) {
+            return;
+        }
+        while (blockedWords.size() >= kMaxBlockedWords &&
+               !blockedWordsOrder.empty()) {
+            blockedWords.erase(blockedWordsOrder.front());
+            blockedWordsOrder.pop_front();
+        }
+        std::string copy(word);
+        blockedWords.insert(copy);
+        blockedWordsOrder.push_back(std::move(copy));
+    }
+
+    static void evictWeakestScope(
+        std::unordered_map<ScopeKey, ScopeState, ScopeKeyHash> &scopeMap) {
+        auto victim = scopeMap.end();
+        double worstScore = std::numeric_limits<double>::max();
+        for (auto sit = scopeMap.begin(); sit != scopeMap.end(); ++sit) {
+            if (sit->first.app == "*") {
+                continue;
+            }
+            const double activity =
+                static_cast<double>(sit->second.l3a.seenTokens) +
+                static_cast<double>(sit->second.l2.activeCount()) * 4.0;
+            const double score =
+                static_cast<double>(sit->second.lastTouch) +
+                std::log1p(activity) * 86400.0;
+            if (score < worstScore) {
+                worstScore = score;
+                victim = sit;
+            }
+        }
+        if (victim != scopeMap.end()) {
+            scopeMap.erase(victim);
+        }
+    }
 
     ~Impl() {
         if (loaderThread.joinable()) {
@@ -2941,28 +3026,7 @@ struct PinyinLivingModel::Impl {
             return it->second;
         }
         if (scopes.size() >= kMaxScopes) {
-            // Token-weighted eviction: preserve deeply trained apps over
-            // one-off transient apps while never evicting shared "*".
-            auto victim = scopes.end();
-            double worstScore = std::numeric_limits<double>::max();
-            for (auto sit = scopes.begin(); sit != scopes.end(); ++sit) {
-                if (sit->first.app == "*") {
-                    continue;
-                }
-                const double activity =
-                    static_cast<double>(sit->second.l3a.seenTokens) +
-                    static_cast<double>(sit->second.l2.activeCount()) * 4.0;
-                const double score =
-                    static_cast<double>(sit->second.lastTouch) +
-                    std::log1p(activity) * 86400.0;
-                if (score < worstScore) {
-                    worstScore = score;
-                    victim = sit;
-                }
-            }
-            if (victim != scopes.end()) {
-                scopes.erase(victim);
-            }
+            evictWeakestScope(scopes);
         }
         auto &st = scopes[key];
         st.lastTouch = now;
@@ -4595,7 +4659,7 @@ void PinyinLivingModel::forgetWord(std::string_view word) {
     d_->lastCommitId = 0;
     breakSequence();
     std::erase_if(d_->mentions, [word](const auto &m) { return m.word == word; });
-    d_->blockedWords.emplace(word);
+    d_->addBlockedWord(word);
     int wid = -1;
     if (auto m = d_->getModel()) {
         const int id = m->lookupWord(word);
@@ -4758,6 +4822,7 @@ void PinyinLivingModel::mergeApp(std::string_view fromApp,
                                                  ws.distinctDays)));
                     dw.lastDay = std::max(dw.lastDay, ws.lastDay);
                 }
+                dst.l3a.enforceWordStatsCap();
                 dst.l3a.undoSnap.valid = false;
             }
         }
@@ -4769,6 +4834,7 @@ void PinyinLivingModel::mergeApp(std::string_view fromApp,
 void PinyinLivingModel::clearUserState() {
     d_->scopes.clear();
     d_->blockedWords.clear();
+    d_->blockedWordsOrder.clear();
     endSession();
 }
 
@@ -4785,11 +4851,11 @@ bool PinyinLivingModel::saveUserState(std::ostream &out) const {
         !writePod(out, fp.vocabHash)) {
         return false;
     }
-    const uint32_t nBlocked = static_cast<uint32_t>(d_->blockedWords.size());
+    const uint32_t nBlocked = static_cast<uint32_t>(d_->blockedWordsOrder.size());
     if (!writePod(out, nBlocked)) {
         return false;
     }
-    for (const auto &w : d_->blockedWords) {
+    for (const auto &w : d_->blockedWordsOrder) {
         if (!writeStr(out, w)) {
             return false;
         }
@@ -5005,8 +5071,9 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
     }
     std::unordered_set<std::string, TransparentStrHash, TransparentStrEq>
         blocked;
+    std::deque<std::string> blockedOrder;
     uint32_t nBlocked = 0;
-    if (!readPod(in, nBlocked) || nBlocked > 16384) {
+    if (!readPod(in, nBlocked) || nBlocked > 65536) {
         return false;
     }
     for (uint32_t i = 0; i < nBlocked; ++i) {
@@ -5014,11 +5081,19 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
         if (!readStr(in, w)) {
             return false;
         }
-        blocked.insert(std::move(w));
+        if (w.empty() || blocked.contains(w)) {
+            continue;
+        }
+        while (blocked.size() >= kMaxBlockedWords && !blockedOrder.empty()) {
+            blocked.erase(blockedOrder.front());
+            blockedOrder.pop_front();
+        }
+        blocked.insert(w);
+        blockedOrder.push_back(std::move(w));
     }
 
     uint32_t nScopes = 0;
-    if (!readPod(in, nScopes) || nScopes > kMaxScopes * 2) {
+    if (!readPod(in, nScopes) || nScopes > kMaxScopes * 4) {
         return false;
     }
     std::unordered_map<ScopeKey, ScopeState, ScopeKeyHash> loaded;
@@ -5050,6 +5125,9 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
                     b.counts[w] = c;
                     b.total += c;
                 }
+            }
+            while (st.l1.orders[oi].size() > kMaxL1Contexts) {
+                st.l1.evictWeakestContext(st.l1.orders[oi]);
             }
         }
         uint32_t nWc = 0;
@@ -5140,10 +5218,14 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
             if (!readPod(in, wid) || !readPod(in, val)) {
                 return false;
             }
+            if (st.l3a.bUser.size() >= kMaxL3aBUser &&
+                !st.l3a.bUser.contains(wid)) {
+                st.l3a.evictWeakestBUser();
+            }
             st.l3a.bUser[wid] = val;
         }
         uint32_t nH = 0;
-        if (!readPod(in, nH) || nH > 32768) {
+        if (!readPod(in, nH) || nH > 65536) {
             return false;
         }
         for (uint32_t i = 0; i < nH; ++i) {
@@ -5243,7 +5325,7 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
                 return false;
             }
             uint32_t nDays = 0;
-            if (!readPod(in, nDays) || nDays > 32768) {
+            if (!readPod(in, nDays) || nDays > 65536) {
                 return false;
             }
             for (uint32_t i = 0; i < nDays; ++i) {
@@ -5259,11 +5341,21 @@ bool PinyinLivingModel::loadUserState(std::istream &in) {
         } else {
             st.l3a.lastDecaySec = st.lastTouch;
         }
+        st.l3a.enforceWordStatsCap();
         if (!loaded.emplace(std::move(key), std::move(st)).second) return false;
+    }
+
+    while (loaded.size() > kMaxScopes) {
+        const size_t before = loaded.size();
+        Impl::evictWeakestScope(loaded);
+        if (loaded.size() == before) {
+            break;
+        }
     }
 
     endSession();
     d_->blockedWords = std::move(blocked);
+    d_->blockedWordsOrder = std::move(blockedOrder);
     d_->scopes = std::move(loaded);
     d_->loadedFp = fp;
     d_->reconciledWithModel = false;

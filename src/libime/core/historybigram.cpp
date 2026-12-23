@@ -763,18 +763,55 @@ public:
         std::log10(DEFAULT_LANGUAGE_MODEL_UNKNOWN_PROBABILITY_PENALTY);
     bool useOnlyUnigram_ = false;
 #ifdef MIO_ENABLE_SMART_LEARNING
+    static constexpr size_t kMaxHistoryScopes = 32;
     Pools pools_;
     std::string activeScope_;
     std::unordered_map<std::string, Pools> inactive_;
+    std::unordered_map<std::string, uint64_t> scopeTouch_;
+    uint64_t scopeTick_ = 0;
+
+    void touchScope(const std::string &id) {
+        scopeTouch_[id] = ++scopeTick_;
+    }
+
+    void enforceScopeCap() {
+        // Total scopes = inactive_.size() + 1 (activeScope_).
+        // Never evict the shared "" scope or activeScope_.
+        while (inactive_.size() + 1 > kMaxHistoryScopes) {
+            auto victim = inactive_.end();
+            uint64_t oldestTick = std::numeric_limits<uint64_t>::max();
+            for (auto it = inactive_.begin(); it != inactive_.end(); ++it) {
+                if (it->first.empty()) {
+                    continue;
+                }
+                auto tit = scopeTouch_.find(it->first);
+                const uint64_t t = (tit != scopeTouch_.end()) ? tit->second : 0;
+                if (t < oldestTick) {
+                    oldestTick = t;
+                    victim = it;
+                }
+            }
+            if (victim == inactive_.end()) {
+                break;
+            }
+            scopeTouch_.erase(victim->first);
+            inactive_.erase(victim);
+        }
+    }
 
     Pools &scope(const std::string &id) {
-        if (id == activeScope_) return pools_;
+        if (id == activeScope_) {
+            touchScope(id);
+            return pools_;
+        }
         auto [it, added] = inactive_.try_emplace(id);
         if (added) {
             for (const auto &pool : pools_) {
                 it->second.emplace_back(pool.maxSize());
             }
         }
+        touchScope(id);
+        enforceScopeCap();
         return it->second;
     }
 
@@ -818,19 +855,35 @@ const std::string &HistoryBigram::scope() const {
 
 void HistoryBigram::setScope(const std::string &scope) {
     FCITX_D();
-    if (scope == d->activeScope_) return;
-    auto next = std::move(d->scope(scope));
-    d->inactive_.erase(scope);
+    if (scope == d->activeScope_) {
+        d->touchScope(scope);
+        return;
+    }
+    HistoryBigramPrivate::Pools next;
+    if (auto it = d->inactive_.find(scope); it != d->inactive_.end()) {
+        next = std::move(it->second);
+        d->inactive_.erase(it);
+    } else {
+        next.reserve(d->pools_.size());
+        for (const auto &pool : d->pools_) {
+            next.emplace_back(pool.maxSize());
+        }
+    }
     if (!d->empty(d->pools_)) {
         d->inactive_.emplace(d->activeScope_, std::move(d->pools_));
+    } else {
+        d->scopeTouch_.erase(d->activeScope_);
     }
     d->pools_ = std::move(next);
     d->activeScope_ = scope;
+    d->touchScope(scope);
+    d->enforceScopeCap();
 }
 
 bool HistoryBigram::clearScope(const std::string &scope) {
     FCITX_D();
     if (scope.empty()) return false;
+    d->scopeTouch_.erase(scope);
     if (scope != d->activeScope_) return d->inactive_.erase(scope) != 0;
     const bool changed = !d->empty(d->pools_);
     for (auto &pool : d->pools_) pool.clear();
@@ -986,49 +1039,92 @@ void HistoryBigram::load(std::istream &in) {
     }
     throw_if_io_fail(unmarshall(in, version));
 #ifdef MIO_ENABLE_SMART_LEARNING
+    // Transactional load: parse into temporary buffers so a corrupted file
+    // never destroys existing in-memory state.
     const auto previous = d->activeScope_;
-    clear();
-    d->activeScope_.clear();
+    HistoryBigramPrivate::Pools loadedPools;
+    loadedPools.reserve(d->pools_.size());
+    for (const auto &pool : d->pools_) {
+        loadedPools.emplace_back(pool.maxSize());
+    }
+    std::unordered_map<std::string, HistoryBigramPrivate::Pools> loadedInactive;
+    std::unordered_map<std::string, uint64_t> loadedTouch;
+    uint64_t loadedTick = 0;
+    auto loadedScope = [&](const std::string &id) -> HistoryBigramPrivate::Pools & {
+        loadedTouch[id] = ++loadedTick;
+        if (id.empty()) {
+            return loadedPools;
+        }
+        auto [it, added] = loadedInactive.try_emplace(id);
+        if (added) {
+            it->second.reserve(d->pools_.size());
+            for (const auto &pool : d->pools_) {
+                it->second.emplace_back(pool.maxSize());
+            }
+        }
+        return it->second;
+    };
 #endif
     switch (version) {
 #ifdef MIO_ENABLE_SMART_LEARNING
     case scopedHistoryVersion:
-        readZSTDCompressed(in, [d](std::istream &stream) {
+        readZSTDCompressed(in, [&](std::istream &stream) {
             uint32_t count = 0;
             throw_if_io_fail(unmarshall(stream, count));
-            if (count > 256) {
+            if (count > 512) {
                 throw std::invalid_argument("Too many history scopes.");
             }
             while (count--) {
                 std::string id;
                 throw_if_io_fail(unmarshallString(stream, id));
-                for (auto &pool : d->scope(id)) pool.load(stream);
+                for (auto &pool : loadedScope(id)) pool.load(stream);
             }
         });
         break;
 #endif
     case 1:
+#ifdef MIO_ENABLE_SMART_LEARNING
+        std::ranges::for_each(loadedPools | std::views::take(2),
+                              [&in](auto &pool) { pool.load(in); });
+#else
         std::ranges::for_each(d->pools_ | std::views::take(2),
                               [&in](auto &pool) { pool.load(in); });
+#endif
         break;
     case 2:
+#ifdef MIO_ENABLE_SMART_LEARNING
+        std::ranges::for_each(loadedPools, [&in](auto &pool) { pool.load(in); });
+#else
         std::ranges::for_each(d->pools_, [&in](auto &pool) { pool.load(in); });
+#endif
         break;
     case 3:
     case historyBinaryFormatVersion:
         // For version 3 and version 4, the format is the same, but version 4
         // contains additional code data, bump the version to it not backward
         // compatible with version 3.
-        readZSTDCompressed(in, [d](std::istream &compressIn) {
+        readZSTDCompressed(in, [&](std::istream &compressIn) {
+#ifdef MIO_ENABLE_SMART_LEARNING
+            std::ranges::for_each(loadedPools, [&compressIn](auto &pool) {
+                pool.load(compressIn);
+            });
+#else
             std::ranges::for_each(d->pools_, [&compressIn](auto &pool) {
                 pool.load(compressIn);
             });
+#endif
         });
         break;
     default:
         throw std::invalid_argument("Invalid history version.");
     }
 #ifdef MIO_ENABLE_SMART_LEARNING
+    d->pools_ = std::move(loadedPools);
+    d->inactive_ = std::move(loadedInactive);
+    d->scopeTouch_ = std::move(loadedTouch);
+    d->scopeTick_ = loadedTick;
+    d->activeScope_.clear();
+    d->enforceScopeCap();
     setScope(previous);
 #endif
 }
@@ -1106,6 +1202,8 @@ void HistoryBigram::clear() {
     FCITX_D();
 #ifdef MIO_ENABLE_SMART_LEARNING
     d->inactive_.clear();
+    d->scopeTouch_.clear();
+    d->scopeTick_ = 0;
 #endif
     std::ranges::for_each(d->pools_, std::mem_fn(&HistoryBigramPool::clear));
 }

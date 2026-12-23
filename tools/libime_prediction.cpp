@@ -23,6 +23,7 @@
 #include "libime/core/constants.h"
 #include "libime/core/datrie.h"
 #include "libime/core/languagemodel.h"
+#include "libime/core/predictionfilter_p.h"
 
 namespace {
 
@@ -65,6 +66,8 @@ int parse(const char *modelFile, const char *arpa, const char *output,
     std::unordered_map<std::string, std::unordered_map<std::string, float>>
         word;
     int grams = -1;
+    size_t skippedInvalid = 0;
+    size_t skippedEcho = 0;
     try {
         while (!in->eof()) {
             if (!std::getline(*in, lineBuf)) {
@@ -97,7 +100,21 @@ int parse(const char *modelFile, const char *arpa, const char *output,
                 continue;
             }
 
-            auto s = score(model, tokens[grams - 1], tokens[grams]);
+            const std::string_view prev = tokens[grams - 1];
+            const std::string_view next = tokens[grams];
+            // Strip pure punctuation/symbol targets and abnormal self-loops /
+            // suffix-overlap echoes before maxSize truncation so real words
+            // fill the prediction quota cleanly.
+            if (prediction_filter::isInvalidPredictionTarget(next)) {
+                ++skippedInvalid;
+                continue;
+            }
+            if (prediction_filter::isImmediatePredictionEcho(prev, {}, next)) {
+                ++skippedEcho;
+                continue;
+            }
+
+            auto s = score(model, prev, next);
             if (s > filter) {
                 word[tokens[grams - 1]][tokens[grams]] = s;
             }
@@ -126,7 +143,9 @@ int parse(const char *modelFile, const char *arpa, const char *output,
     }
 
     std::cerr << "Memory: " << trie.mem_size()
-              << " Number of entries: " << trie.size();
+              << " Number of entries: " << trie.size()
+              << " Skipped invalid/punc: " << skippedInvalid
+              << " Skipped echo: " << skippedEcho << '\n';
 
     std::ofstream fout;
     std::ostream *out;

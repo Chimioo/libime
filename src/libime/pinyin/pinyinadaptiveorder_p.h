@@ -171,8 +171,37 @@ public:
         recent = {};
         changed = 0;
     }
+    void advanceContext(const Context &ctx, std::string_view before,
+                        std::string_view word) {
+        const bool linked = continuous(ctx, before);
+        startCommit();
+        const auto &history = previous.words;
+        Key next;
+        next.setOwner(ctx.app, ctx.role);
+        for (int n = 0; n <= (linked ? history.order : 0); ++n) {
+            Key key;
+            key.setOwner(ctx.app, ctx.role);
+            bool prefixOk = true;
+            for (int i = history.order - n; i < history.order; ++i) {
+                if (!key.append(history.token(i))) {
+                    prefixOk = false;
+                    break;
+                }
+            }
+            if (!prefixOk || !key.append(word)) break;
+            if (key.order < orders) next = key;
+        }
+        recent = {next, ctx.now};
+    }
+
     void observe(const Context &ctx, std::string_view before,
                  std::string_view word, bool picked) {
+        // Never self-reinforce zero-input prediction picks into variable-order
+        // transition mass; only slide the transient context window.
+        if (picked) {
+            advanceContext(ctx, before, word);
+            return;
+        }
         const bool linked = continuous(ctx, before);
         startCommit();
         const auto &history = previous.words;
@@ -193,7 +222,7 @@ public:
             changes[changed++] = {&r, r};
             const float prior = r.hits && r.key == key ? r.weight(ctx.now) : 0;
             if (prior < .05f) r = Row{key};
-            r.mass = std::min(64.f, prior + (picked ? .65f : 1.f));
+            r.mass = std::min(64.f, prior + 1.f);
             r.hits = std::min<int>(65535, r.hits + 1);
             r.updated = ctx.now;
             if (key.order < orders) next = key;

@@ -208,10 +208,27 @@ void feedback() {
     m.commit(ctx, "新建", "项目", "xiang'mu", "xm", e);
     CHECK(dashboard(m).find("\"trials\":0") != std::string::npos);
 
-    // Accepting a zero-prefix opener reinforces its opener habit cleanly.
+    // Zero-prefix opener chips must NOT self-reinforce or synthesize habits;
+    // genuine turn-start manual commits build openers, and undoing an accepted
+    // opener penalizes its score.
     m.acceptOpener(ctx, "早上好");
     m.acceptOpener(ctx, "早上好");
-    CHECK(has(m.openers(ctx, 4), "早上好"));
+    CHECK(!has(m.openers(ctx, 4), "早上好"));
+    for (int i = 0; i < 2; ++i) {
+        m.commit(ctx, "", "早上好", "zao'shang'hao", "zsh", {}, false, nullptr,
+                 /*isTurnStart=*/true);
+    }
+    auto opsBefore = m.openers(ctx, 4);
+    CHECK(has(opsBefore, "早上好"));
+    const float opScoreBefore = opsBefore.front().score;
+    const uint64_t opId = m.acceptOpener(ctx, "早上好");
+    CHECK(opId != 0);
+    auto opsAfterTap = m.openers(ctx, 4);
+    CHECK(has(opsAfterTap, "早上好"));
+    CHECK(opsAfterTap.front().score <= opScoreBefore + 1e-4f);
+    CHECK(m.undo(opId, ctx));
+    auto opsAfterUndo = m.openers(ctx, 4);
+    CHECK(opsAfterUndo.empty() || opsAfterUndo.front().score < opScoreBefore);
 }
 
 void changingPreference() {
@@ -351,13 +368,16 @@ void auditRegressions() {
               InputRole::LongText);
     }
 
-    // 4) P2 #11: acceptOpener works with shortcuts disabled, persists, and supports undo
+    // 4) P2 #11: Turn-start openers work with shortcuts disabled, persist,
+    //    and acceptOpener supports undo without self-reinforcing.
     {
         Memory m;
         auto ctx = chat;
         m.setOption("shortcuts", false);
-        m.acceptOpener(ctx, "早上好");
-        m.acceptOpener(ctx, "早上好");
+        for (int i = 0; i < 2; ++i) {
+            m.commit(ctx, "", "早上好", "zao'shang'hao", "zsh", {}, false,
+                     nullptr, /*isTurnStart=*/true);
+        }
         CHECK(has(m.openers(ctx, 4), "早上好"));
         std::stringstream ss;
         m.save(ss);
@@ -370,7 +390,7 @@ void auditRegressions() {
             }
         }
         CHECK(has(reloaded.openers(ctx, 4), "早上好"));
-        const uint64_t undoId = m.acceptOpener(ctx, "晚安啦");
+        const uint64_t undoId = m.acceptOpener(ctx, "早上好");
         CHECK(undoId != 0);
         CHECK(m.undo(undoId, ctx));
     }

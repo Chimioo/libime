@@ -2836,8 +2836,9 @@ struct PinyinLivingModel::Impl {
                 mentions.push_back({w, segStripPy, segPy, cid, clause, ctx.now});
             }
 
-            // Learn transition FROM current context -> w (only if >= 1 prior word)
-            if (!kv.words.empty()) {
+            // Learn transition FROM current context -> w (only if >= 1 prior word).
+            // Never self-feed zero-input prediction picks into L1/L2/L3a!
+            if (!isPredictionPick && !kv.words.empty()) {
                 float p0 = 0.0F;
                 if (isInVocab) {
                     const float qSc =
@@ -2863,15 +2864,11 @@ struct PinyinLivingModel::Impl {
                 }
 
                 st.l1.observeTransition(kv.words, w, segPy, !isInVocab, l1Undo);
-
-                // Never self-feed prediction clicks into L2/L3a neural weights!
-                if (!isPredictionPick) {
-                    st.l2.observe(kv.lastQ.data(), w, isInVocab ? wid : -1, p0,
-                                  cid, segStripPy, segInits);
-                    if (isInVocab) {
-                        st.l3a.onlineStep(*m, kv.lastH.data(), kv.lastQ.data(),
-                                          wid);
-                    }
+                st.l2.observe(kv.lastQ.data(), w, isInVocab ? wid : -1, p0,
+                              cid, segStripPy, segInits);
+                if (isInVocab) {
+                    st.l3a.onlineStep(*m, kv.lastH.data(), kv.lastQ.data(),
+                                      wid);
                 }
             }
             // Advance KV-Cache with the committed token!
@@ -3202,6 +3199,13 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
         if (recentContentSet.contains(w)) {
             return true;
         }
+        // Only check suffix-overlap against session content words for multi-char
+        // content words (never dampen 1-char function words like "是" after "但是"
+        // or "么" after "什么").
+        if (utf8CharCount(w) < 2 ||
+            prediction_filter::isCommonClauseRecurrentMulti(w)) {
+            return false;
+        }
         for (const auto &rw : d_->recentContent) {
             if (prediction_filter::isSuffixOverlapEcho(rw, w)) {
                 return true;
@@ -3497,7 +3501,7 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
                 continue;
             }
         } else if (prediction_filter::isShortWindowContentEcho(tokens, cand.word)) {
-            if (cand.prob < 0.35F) {
+            if (cand.prob < kRepeatFloorMulti) {
                 continue;
             }
         } else if (recent5.contains(cand.word)) {

@@ -4607,6 +4607,19 @@ void PinyinUserTwin::observeCommit(const CommitObservation &obs) {
     d->lastUndo.prevChannels = d->channels;
     d->lastUndo.hasChannelSnap = true;
 
+    // Never self-reinforce zero-input prediction picks into HPYP counts/burst,
+    // Persona wordMass/commits, Semantic unigram/cooc, Typed-Slots, or
+    // counterfactual/rerank weights (including non-top-1 extra gain).
+    // Only advance the volatile session window for already-known semantic words
+    // while preserving the undo snapshot so immediate undo still applies regret.
+    if (obs.isPrediction) {
+        if (isSalientWord(obs.word, obs.selfInfo) &&
+            d->semNodes.contains(obs.word)) {
+            d->pushSessionWord(obs.word, now, 0.45F, appHash, ctx.isolated);
+        }
+        return;
+    }
+
     if (obs.wasCorrection) {
         const float step = obs.displayedRank > 0 ? -0.05F : -0.02F;
         d->corrRegretEma =
@@ -5198,7 +5211,7 @@ bool PinyinUserTwin::observeUndo(std::string_view undoneWord,
             p.syncCentroidQ();
         }
     }
-    if (d->totalTwinCommits > 0) {
+    if (!snap.undoneIsPredict && d->totalTwinCommits > 0) {
         --d->totalTwinCommits;
     }
     d->corrRegretEma =

@@ -155,12 +155,25 @@ inline bool isReduplicableSingleHan(std::string_view w) {
         "陪", "猜", "碰", "收", "理", "奶", "叔", "弟", "舅", "日",
         "声", "字", "趟", "阵", "片", "块", "条", "颗", "粒",
     };
+    static constexpr std::array<std::string_view, 56> kTable3 = {
+        "哎", "诶", "哦", "噢", "呦", "哟", "嗬", "瞅", "瞧", "别",
+        "来", "去", "等", "坐", "给", "数", "切", "贴", "摇", "晒",
+        "泡", "穿", "戴", "带", "溜", "飞", "飘", "闪", "晃", "乖",
+        "棒", "香", "甜", "酸", "辣", "咸", "软", "硬", "滑", "湿",
+        "直", "弯", "瘦", "美", "帅", "嫩", "旧", "假", "错", "咦",
+        "嗨", "嘛", "吧", "呢", "背", "扫",
+    };
     for (std::string_view item : kTable) {
         if (item == w) {
             return true;
         }
     }
     for (std::string_view item : kTable2) {
+        if (item == w) {
+            return true;
+        }
+    }
+    for (std::string_view item : kTable3) {
         if (item == w) {
             return true;
         }

@@ -900,6 +900,21 @@ uint64_t PinyinHabitMemory::commit(const Context &ctx, std::string_view before,
     // and explicit resets already clear the transient scene separately.
     const bool opening = isTurnStart && prefix.empty();
     d->advanceScene(scope, ctx, word, code, opening, prediction);
+    // Zero-input prediction picks must never self-reinforce shortcuts, openers,
+    // trigrams, next-word habits, or synthetic phrase chains. Only telemetry,
+    // transient scene, and the AdaptiveOrder context window advance.
+    if (prediction) {
+        if (ctx.role == 1 || !d->options.phrases) {
+            d->adaptive.reset();
+        } else if (d->options.trigrams && d->options.variableOrder &&
+                   safeWord(word) && !ctx.previous.empty()) {
+            d->adaptive.advanceContext(ctx, before, word);
+        } else {
+            d->adaptive.startCommit();
+        }
+        d->chain = {};
+        return u.id;
+    }
     const bool linked =
         d->options.phrases && ctx.role != 1 && !prefix.empty() &&
         !d->chain.text.empty() && d->chain.scope == scope &&
@@ -1052,6 +1067,7 @@ bool PinyinHabitMemory::undo(uint64_t id, const Context &ctx) {
         return false;
     auto u = std::exchange(d->undo, {});
     d->adaptive.undo(u.accepted);
+    bool penalized = false;
     for (auto &[key, old] : u.buckets) {
         auto &bucket = d->table[key];
         d->total -= bucket.size();
@@ -1066,11 +1082,45 @@ bool PinyinHabitMemory::undo(uint64_t id, const Context &ctx) {
                         ? e.previous == u.previous && e.before == u.penultimate
                         : u.prefix.ends_with(e.before)))) {
                     e.rejection = std::min(6.f, e.rejection + 1.8f);
+                    penalized = true;
                 }
             }
         }
         d->total += old.size();
         bucket = std::move(old);
+    }
+    // Zero-input prediction taps and opener taps do not write positive evidence
+    // into d->table, so u.buckets may be empty; undoing an accepted prediction
+    // must still apply rejection penalty to matching entries.
+    if (u.accepted && !penalized && !u.chosen.empty()) {
+        auto applyRejection = [&](const Key &key, auto &&pred) {
+            if (auto it = d->table.find(key); it != d->table.end()) {
+                for (auto &e : it->second) {
+                    if (e.word == u.chosen && pred(e)) {
+                        e.rejection = std::min(6.f, e.rejection + 1.8f);
+                    }
+                }
+            }
+        };
+        if (!u.prefix.empty()) {
+            applyRejection(
+                Key{u.scope, "N" + std::string(tail(u.prefix, 1))},
+                [&](const Entry &e) {
+                    return !e.before.empty() && u.prefix.ends_with(e.before);
+                });
+        } else {
+            applyRejection(
+                Key{u.scope, "O"},
+                [](const Entry &e) { return e.before.empty(); });
+        }
+        if (!u.previous.empty()) {
+            applyRejection(
+                Key{u.scope, "T" + u.previous},
+                [&](const Entry &e) {
+                    return e.previous == u.previous &&
+                           e.before == u.penultimate;
+                });
+        }
     }
     d->chain = std::move(u.chain);
     d->scene = std::move(u.scene);
@@ -1601,30 +1651,10 @@ uint64_t PinyinHabitMemory::acceptOpener(const Context &ctx,
     u.accepted = true;
     d->compact();
 
-    // Always reinforce/store inside the dedicated opener bucket 'O' so undoing
-    // an opener chip never penalizes a pinyin 'A' shortcut entry!
-    const Key oKey{scope, "O"};
-    bool reinforced = false;
-    if (auto it = d->table.find(oKey); it != d->table.end()) {
-        for (auto &e : it->second) {
-            if (e.before.empty() && e.word == word) {
-                u.buckets.emplace(oKey, it->second);
-                e.add(ctx, /*picked=*/true);
-                reinforced = true;
-                break;
-            }
-        }
-    }
-    if (!reinforced) {
-        Entry e;
-        e.word = std::string(word);
-        e.hits = 1; // becomes durable (hits == 2) on observe() so it surfaces
-        e.distinctDays = 1;
-        e.lastDay = ctx.day;
-        e.updated = ctx.now;
-        e.stable = 0.65f;
-        d->observe(scope, std::move(e), ctx, /*picked=*/true);
-    }
+    // Tapping a zero-prefix opener chip is a prediction pick: do NOT reinforce
+    // or synthesize positive evidence in bucket 'O' (prevents self-reinforcement
+    // collapse). Undo still applies rejection penalty to matching 'O' entries
+    // without touching 'A' shortcuts.
     auto &m = d->metrics[scope];
     ++m.picked;
     m.predictedChars += count(word);

@@ -1105,9 +1105,17 @@ struct L1State {
         enforceWordClauseCap();
         undo.words.push_back(nextWord);
         const size_t n = history.size();
+        const bool fnTail =
+            n > 0 &&
+            prediction_filter::isHighEntropyFunctionWord(history.back());
         for (int ord = 1; ord <= 3; ++ord) {
             if (n < static_cast<size_t>(ord)) {
                 break;
+            }
+            // High-entropy function words ("的/了/在/是"...) must not pollute
+            // order-1 buckets; keep order-2/3 anchors (e.g. "朋友 的 -> 生日").
+            if (ord == 1 && fnTail) {
+                continue;
             }
             std::string key = joinKey(history, n - static_cast<size_t>(ord),
                                       static_cast<size_t>(ord));
@@ -2955,8 +2963,12 @@ struct PinyinLivingModel::Impl {
                 }
 
                 st.l1.observeTransition(kv.words, w, segPy, !isInVocab, l1Undo);
-                st.l2.observe(kv.lastQ.data(), w, isInVocab ? wid : -1, p0,
-                              cid, segStripPy, segInits);
+                const bool fnCtxTail =
+                    prediction_filter::isHighEntropyFunctionWord(kv.words.back());
+                if (!fnCtxTail || kv.words.size() >= 3) {
+                    st.l2.observe(kv.lastQ.data(), w, isInVocab ? wid : -1, p0,
+                                  cid, segStripPy, segInits);
+                }
                 if (isInVocab) {
                     st.l3a.onlineStep(*m, kv.lastH.data(), kv.lastQ.data(),
                                       wid);
@@ -3323,8 +3335,13 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
         for (const auto &[wid, _] : st->l3a.bUser) {
             addId(wid);
         }
-        l2Gate = st->l2.query(d_->kv.lastQ.data(), {}, kL2SimFloorZero,
-                              kL2SimMidZero, kL2MaxLamZero, d_->blockedWords,
+        const bool fnCtxTail =
+            prediction_filter::isHighEntropyFunctionWord(tokens.back());
+        const float l2SimFloor = fnCtxTail ? 0.72F : kL2SimFloorZero;
+        const float l2SimMid = fnCtxTail ? 0.82F : kL2SimMidZero;
+        const float l2MaxLam = fnCtxTail ? 0.06F : kL2MaxLamZero;
+        l2Gate = st->l2.query(d_->kv.lastQ.data(), {}, l2SimFloor,
+                              l2SimMid, l2MaxLam, d_->blockedWords,
                               l2Vocab, l2Oov);
         for (const auto &[wid, _] : l2Vocab) {
             addId(wid);
@@ -3333,6 +3350,9 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
         for (int ord = 1; ord <= 3; ++ord) {
             if (nTok < static_cast<size_t>(ord)) {
                 break;
+            }
+            if (ord == 1 && fnCtxTail) {
+                continue;
             }
             const auto key = L1State::joinKey(
                 tokens, nTok - static_cast<size_t>(ord),
@@ -3840,9 +3860,14 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::completePrefix(
     const bool allowJp = (rawPinyin.size() >= 2);
     if (st) {
         const size_t nTok = tokens.size();
+        const bool fnCtxTail =
+            prediction_filter::isHighEntropyFunctionWord(tokens.back());
         for (int ord = 1; ord <= 3; ++ord) {
             if (nTok < static_cast<size_t>(ord)) {
                 break;
+            }
+            if (ord == 1 && fnCtxTail) {
+                continue;
             }
             const auto key = L1State::joinKey(
                 tokens, nTok - static_cast<size_t>(ord),
@@ -4203,9 +4228,14 @@ void PinyinLivingModel::scoreCandidatesBatch(
     // Add L1 exact 1..3-gram personal continuation bonus for composing candidates
     if (st) {
         const size_t nTok = tokens.size();
+        const bool fnCtxTail =
+            prediction_filter::isHighEntropyFunctionWord(tokens.back());
         for (int ord = 1; ord <= 3; ++ord) {
             if (nTok < static_cast<size_t>(ord)) {
                 break;
+            }
+            if (ord == 1 && fnCtxTail) {
+                continue;
             }
             const auto key = L1State::joinKey(
                 tokens, nTok - static_cast<size_t>(ord),

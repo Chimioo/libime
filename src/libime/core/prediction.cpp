@@ -194,6 +194,9 @@ Prediction::predictWithScore(const State &state,
     const std::string_view prevWord =
         !sentence.empty() ? std::string_view(sentence.back())
                           : std::string_view{};
+    const bool prevIsFnWord =
+        !prevWord.empty() &&
+        prediction_filter::isHighEntropyFunctionWord(prevWord);
     const auto *userLm = dynamic_cast<const UserLanguageModel *>(d->model_);
     const State &evalState =
         (userLm && userLm->useOnlyUnigram()) ? d->model_->nullState() : state;
@@ -235,25 +238,30 @@ Prediction::predictWithScore(const State &state,
             const float recencyBonus =
                 std::min(0.28F, 0.14F * std::log1p(recentEffHits));
             if (isStaticOov) {
-                if (rawBi < 3) {
+                const int32_t minOovBi = prevIsFnWord ? 4 : 3;
+                if (rawBi < minOovBi) {
                     continue;
                 }
+                const float oovBoost =
+                    std::min(0.75F,
+                             0.25F * std::log1p(static_cast<float>(rawBi - 2))) +
+                    recencyBonus;
                 score = std::max(score, -4.5F) +
-                        std::min(0.75F,
-                                 0.25F * std::log1p(
-                                             static_cast<float>(rawBi - 2))) +
-                        recencyBonus;
-            } else if (!fromStatic && rawBi < 2) {
-                // One-off HistoryBigram pairs absent from the static .predict
+                        (prevIsFnWord ? std::min(0.15F, oovBoost) : oovBoost);
+            } else if (!fromStatic && rawBi < (prevIsFnWord ? 4 : 2)) {
+                // One-off HistoryBigram pairs (and noisy <4-hit pairs after
+                // high-entropy function words) absent from the static .predict
                 // trie must not pollute next-word predictions.
                 continue;
             } else if (rawBi == 1) {
-                score += 0.06F + recencyBonus * 0.35F;
+                const float boost = 0.06F + recencyBonus * 0.35F;
+                score += prevIsFnWord ? std::min(0.08F, boost) : boost;
             } else if (rawBi >= 2) {
-                score += std::min(
-                             0.75F,
+                const float boost =
+                    std::min(0.75F,
                              0.25F * std::log1p(static_cast<float>(rawBi - 1))) +
-                         recencyBonus;
+                    recencyBonus;
+                score += prevIsFnWord ? std::min(0.15F, boost) : boost;
             }
         } else if (isStaticOov) {
             continue;

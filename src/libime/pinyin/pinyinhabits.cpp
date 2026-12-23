@@ -301,10 +301,19 @@ bool top3(const std::vector<std::string> &list, std::string_view word) {
                      word) != list.begin() + std::min<size_t>(3, list.size());
 }
 
+std::string nextBucketKey(std::string_view prefix) {
+    const auto last1 = tail(prefix, 1);
+    if (count(prefix) >= 2 &&
+        prediction_filter::isHighEntropyFunctionWord(last1)) {
+        return "N" + std::string(tail(prefix, 2));
+    }
+    return "N" + std::string(last1);
+}
+
 std::string stem(const Entry &e) {
     if (!e.previous.empty()) return "T" + e.previous;
     if (!e.before.empty())
-        return "N" + std::string(tail(e.before, 1));
+        return nextBucketKey(e.before);
     return e.code.empty() ? std::string("O") : "A" + e.code.substr(0, 1);
 }
 
@@ -678,7 +687,7 @@ struct PinyinHabitMemory::Impl {
             if (!contextual && raw.empty())
                 continue;
             const Key key{scope, contextual
-                                     ? "N" + std::string(tail(undo.prefix, 1))
+                                     ? nextBucketKey(undo.prefix)
                                      : "A" + std::string(raw.substr(0, 1))};
             auto it = table.find(key);
             if (it == table.end())
@@ -853,7 +862,7 @@ struct PinyinHabitMemory::Impl {
                 !(s.reasons & ContextMatch) || initials(s.pinyin) != raw)
                 return;
         }
-        const std::string key = "N" + std::string(tail(prefix, 1));
+        const std::string key = nextBucketKey(prefix);
         float support[2]{};
         const Scene active = scene.active({ctx.app, ctx.role}, ctx.now);
         for (const auto &link : related(ctx.app, ctx.now)) {
@@ -1072,6 +1081,9 @@ uint64_t PinyinHabitMemory::commit(const Context &ctx, std::string_view before,
             return;
         Entry e;
         e.before = tail(previous, 6);
+        if (count(e.before) == 1 &&
+            prediction_filter::isHighEntropyFunctionWord(e.before))
+            return;
         e.word = next;
         e.pinyin = spelling;
         e.composite = composite;
@@ -1194,7 +1206,7 @@ bool PinyinHabitMemory::undo(uint64_t id, const Context &ctx) {
         };
         if (!u.prefix.empty()) {
             applyRejection(
-                Key{u.scope, "N" + std::string(tail(u.prefix, 1))},
+                Key{u.scope, nextBucketKey(u.prefix)},
                 [&](const Entry &e) {
                     return !e.before.empty() && u.prefix.ends_with(e.before);
                 });
@@ -1332,6 +1344,8 @@ PinyinHabitMemory::complete(const Context &ctx, std::string_view before,
                 // (e.g. "... / 去 -> 开会") still match cleanly.
                 if (raw.empty() && matchLen == 1) {
                     const auto lastChar = tail(prefix, 1);
+                    if (prediction_filter::isHighEntropyFunctionWord(lastChar))
+                        continue;
                     const bool currentBoundary =
                         count(prefix) == 1 || ctx.previous == lastChar;
                     const bool storedBoundary =
@@ -1390,7 +1404,7 @@ PinyinHabitMemory::complete(const Context &ctx, std::string_view before,
         ctx.backoffApp != ctx.app;
     const Scope backoffScope{ctx.backoffApp, ctx.role};
     if (ctx.role != 1 && d->options.phrases && !prefix.empty()) {
-        const std::string nk = "N" + std::string(tail(prefix, 1));
+        const std::string nk = nextBucketKey(prefix);
         visitScope(scope, 1.0f, nk, true);
         if (hasBackoff)
             visitScope(backoffScope, 0.78f, nk, true);
@@ -1522,7 +1536,7 @@ void PinyinHabitMemory::scoreCandidatesBatch(
             const std::vector<Entry> *nBucket = nullptr;
             if (!prefix.empty()) {
                 if (auto nit = d->table.find(
-                        {scope, "N" + std::string(tail(prefix, 1))});
+                        {scope, nextBucketKey(prefix)});
                     nit != d->table.end()) {
                     nBucket = &nit->second;
                 }
@@ -1626,7 +1640,7 @@ PinyinHabitMemory::recallSequenceCandidates(const Context &ctx,
     }
     if (!prefix.empty()) {
         if (auto nit =
-                d->table.find({scope, "N" + std::string(tail(prefix, 1))});
+                d->table.find({scope, nextBucketKey(prefix)});
             nit != d->table.end()) {
             for (const auto &e : nit->second) {
                 if (e.durable() && e.strength(ctx.now) >= 0.5f) {

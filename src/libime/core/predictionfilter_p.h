@@ -258,6 +258,25 @@ inline bool isCommonClauseRecurrentMulti(std::string_view w) {
     return false;
 }
 
+// High-entropy single-Han structural/auxiliary function words with huge
+// follower fan-out (excludes demonstratives/classifiers/causatives like
+// "这/那/一/把/让/给/跟" that carry strong personal collocations).
+// Governed ONLY as order-1 / single-character context keys (never banned as
+// prediction targets themselves); order-2/3 anchors like "朋友 的 -> 生日"
+// remain completely intact.
+inline bool isHighEntropyFunctionWord(std::string_view w) {
+    static constexpr std::array<std::string_view, 13> kTable = {
+        "的", "了", "在", "是", "着", "过", "地",
+        "和", "与", "对", "就", "都", "也",
+    };
+    for (std::string_view item : kTable) {
+        if (item == w) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Immediate echo check against the most recently committed token (distance 1).
 // Returns true if `cand` should be suppressed as an abnormal immediate echo.
 inline bool isImmediatePredictionEcho(std::string_view prev,

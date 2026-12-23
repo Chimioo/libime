@@ -1711,25 +1711,32 @@ struct L3aState {
         // (wid, hadBias, prevBias, prevHits, hadDays, prevDays)
         std::vector<std::tuple<int, bool, float, int, bool, WordStability>>
             touchedWords;
-    } undoSnap;
+    };
+    static constexpr size_t kMaxUndoDepth = 4;
+    std::deque<Snapshot> undoLog;
 
     void beginCommitSnapshot(int64_t cid) {
-        undoSnap.valid = true;
-        undoSnap.commitId = cid;
-        undoSnap.seenTokens = seenTokens;
-        undoSnap.prevUpdates = updates;
-        undoSnap.prevLastDecaySec = lastDecaySec;
-        undoSnap.A = A;
-        undoSnap.B = B;
-        undoSnap.dU = dU;
-        undoSnap.touchedWords.clear();
+        Snapshot snap;
+        snap.valid = true;
+        snap.commitId = cid;
+        snap.seenTokens = seenTokens;
+        snap.prevUpdates = updates;
+        snap.prevLastDecaySec = lastDecaySec;
+        snap.A = A;
+        snap.B = B;
+        snap.dU = dU;
+        undoLog.push_back(std::move(snap));
+        while (undoLog.size() > kMaxUndoDepth) {
+            undoLog.pop_front();
+        }
     }
 
     void recordTouchedWordForUndo(int wid) {
-        if (!undoSnap.valid || wid < 0) {
+        if (undoLog.empty() || !undoLog.back().valid || wid < 0) {
             return;
         }
-        for (const auto &t : undoSnap.touchedWords) {
+        auto &snap = undoLog.back();
+        for (const auto &t : snap.touchedWords) {
             if (std::get<0>(t) == wid) {
                 return;
             }
@@ -1737,7 +1744,7 @@ struct L3aState {
         auto bit = bUser.find(wid);
         auto hit = wordHits.find(wid);
         auto dit = wordDays.find(wid);
-        undoSnap.touchedWords.emplace_back(
+        snap.touchedWords.emplace_back(
             wid, bit != bUser.end(),
             bit != bUser.end() ? bit->second : 0.0F,
             hit != wordHits.end() ? hit->second : 0,
@@ -1822,7 +1829,7 @@ struct L3aState {
         bUser.clear();
         wordHits.clear();
         wordDays.clear();
-        undoSnap = {};
+        undoLog.clear();
         const float scale = 1.0F / std::sqrt(static_cast<float>(dm));
         uint32_t st = 374U;
         for (float &v : A) {
@@ -2088,20 +2095,23 @@ struct L3aState {
     }
 
     bool undoLast(int64_t expectedCommitId = 0) {
-        if (!undoSnap.valid) {
+        if (undoLog.empty() || !undoLog.back().valid) {
             return false;
         }
-        if (expectedCommitId != 0 && undoSnap.commitId != expectedCommitId) {
+        if (expectedCommitId != 0 &&
+            undoLog.back().commitId != expectedCommitId) {
             return false;
         }
-        seenTokens = undoSnap.seenTokens;
-        updates = undoSnap.prevUpdates;
-        lastDecaySec = undoSnap.prevLastDecaySec;
-        A = std::move(undoSnap.A);
-        B = std::move(undoSnap.B);
-        dU = std::move(undoSnap.dU);
+        auto snap = std::move(undoLog.back());
+        undoLog.pop_back();
+        seenTokens = snap.seenTokens;
+        updates = snap.prevUpdates;
+        lastDecaySec = snap.prevLastDecaySec;
+        A = std::move(snap.A);
+        B = std::move(snap.B);
+        dU = std::move(snap.dU);
         for (const auto &[wid, hadBias, prevBias, prevHits, hadDays, prevDays] :
-             undoSnap.touchedWords) {
+             snap.touchedWords) {
             if (prevHits == 0) {
                 wordHits.erase(wid);
             } else {
@@ -2118,8 +2128,6 @@ struct L3aState {
                 wordDays[wid] = prevDays;
             }
         }
-        undoSnap.touchedWords.clear();
-        undoSnap.valid = false;
         return true;
     }
 
@@ -2787,6 +2795,7 @@ struct ScopeState {
     ExpressionStyle style;
     ExposurePenalty exposurePenalty;
     uint64_t lastTouch = 0;
+    int64_t auxUndoCommitId = 0;
     L1State l1;
     L2State l2;
     L3aState l3a;
@@ -2893,8 +2902,12 @@ struct PinyinLivingModel::Impl {
         }
     }
 
+    static constexpr size_t kMaxCommitUndoDepth = 4;
     int64_t nextCommitId = 1;
-    int64_t lastCommitId = 0;
+    std::deque<std::pair<ScopeKey, int64_t>> commitUndoStack;
+    int64_t lastCommitId() const {
+        return commitUndoStack.empty() ? 0 : commitUndoStack.back().second;
+    }
     mutable ModelFingerprint loadedFp{};
     mutable bool reconciledWithModel = false;
     std::unordered_set<std::string, TransparentStrHash, TransparentStrEq>
@@ -3213,7 +3226,11 @@ struct PinyinLivingModel::Impl {
 
         auto &st = getOrCreateScope(*m, scopeKey, ctx.now);
         const int64_t cid = nextCommitId++;
-        lastCommitId = cid;
+        commitUndoStack.emplace_back(scopeKey, cid);
+        while (commitUndoStack.size() > kMaxCommitUndoDepth) {
+            commitUndoStack.pop_front();
+        }
+        st.auxUndoCommitId = cid;
         st.lexicon.undo.clear();
         st.intent.undo.clear();
         st.tails.undo.clear();
@@ -3225,11 +3242,7 @@ struct PinyinLivingModel::Impl {
         L1State::UndoItem l1Undo;
         l1Undo.commitId = cid;
 
-        if (isPredictionPick) {
-            // Prediction picks do NOT update L3a: invalidate any earlier L3a
-            // snapshot so undoing this click never clobbers the prior typed commit!
-            st.l3a.undoSnap.valid = false;
-        } else {
+        if (!isPredictionPick) {
             st.l3a.beginCommitSnapshot(cid);
         }
 
@@ -3438,12 +3451,12 @@ void PinyinLivingModel::endSession() {
     d_->clearTopic();
     d_->mentions.clear();
     d_->clause = 0;
-    d_->lastCommitId = 0;
+    d_->commitUndoStack.clear();
 }
 
 bool PinyinLivingModel::observeRewrite(const Context &ctx, uint64_t commitId,
                                        std::string_view before, std::string_view after) {
-    if (!commitId || ctx.role == 1 || commitId != static_cast<uint64_t>(d_->lastCommitId) ||
+    if (!commitId || ctx.role == 1 || commitId != static_cast<uint64_t>(d_->lastCommitId()) ||
         !d_->sameSession(Impl::normalizeScope(ctx), ctx.now) ||
         before == after || before.size() > 24 || after.size() > 24 ||
         !isAllHan(before) || !isAllHan(after) || utf8CharCount(before) < 2 ||
@@ -4627,26 +4640,32 @@ bool PinyinLivingModel::undoLastCommit(const Context &ctx) {
 bool PinyinLivingModel::undoCommit(const Context &ctx,
                                    uint64_t expectedCommitId) {
     const auto scopeKey = Impl::normalizeScope(ctx);
-    if (d_->lastCommitId <= 0 || scopeKey != d_->lastScope ||
-        (expectedCommitId != 0 &&
-         expectedCommitId != static_cast<uint64_t>(d_->lastCommitId))) {
+    if (d_->commitUndoStack.empty() ||
+        d_->commitUndoStack.back().first != scopeKey) {
+        return false;
+    }
+    const int64_t targetCid = d_->commitUndoStack.back().second;
+    if (expectedCommitId != 0 &&
+        expectedCommitId != static_cast<uint64_t>(targetCid)) {
         return false;
     }
     auto it = d_->scopes.find(scopeKey);
     if (it == d_->scopes.end()) {
         return false;
     }
-    const int64_t targetCid = d_->lastCommitId;
     if (!it->second.l1.undoLast(targetCid)) return false;
-    it->second.lexicon.rollback();
-    it->second.intent.rollback();
-    it->second.tails.rollback();
-    it->second.assoc.rollback();
-    it->second.style.rollback();
+    if (it->second.auxUndoCommitId == targetCid) {
+        it->second.lexicon.rollback();
+        it->second.intent.rollback();
+        it->second.tails.rollback();
+        it->second.assoc.rollback();
+        it->second.style.rollback();
+        it->second.auxUndoCommitId = 0;
+    }
     it->second.l2.undoCommit(targetCid);
     it->second.l3a.undoLast(targetCid);
     std::erase_if(d_->mentions, [targetCid](const auto &m) { return m.commit == targetCid; });
-    d_->lastCommitId = 0;
+    d_->commitUndoStack.pop_back();
     breakSequence();
     return true;
 }
@@ -4656,7 +4675,7 @@ void PinyinLivingModel::forgetWord(std::string_view word) {
         return;
     }
     // Old undo snapshots must never reintroduce a forgotten spelling/bias.
-    d_->lastCommitId = 0;
+    d_->commitUndoStack.clear();
     breakSequence();
     std::erase_if(d_->mentions, [word](const auto &m) { return m.word == word; });
     d_->addBlockedWord(word);
@@ -4823,7 +4842,7 @@ void PinyinLivingModel::mergeApp(std::string_view fromApp,
                     dw.lastDay = std::max(dw.lastDay, ws.lastDay);
                 }
                 dst.l3a.enforceWordStatsCap();
-                dst.l3a.undoSnap.valid = false;
+                dst.l3a.undoLog.clear();
             }
         }
         d_->scopes.erase(srcKey);

@@ -368,7 +368,7 @@ public:
 
     std::string exportDashboardJson() const;
 
-    void load(std::istream &in);
+    bool load(std::istream &in);
     void save(std::ostream &out) const;
 
     size_t opCount() const;

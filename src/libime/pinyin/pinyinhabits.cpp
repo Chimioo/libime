@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
 #include <iomanip>
 #include <map>
 #include <sstream>
@@ -443,12 +444,33 @@ struct PinyinHabitMemory::Impl {
         return links;
     }
     uint64_t generation = 1, nextId = 0;
+    static constexpr size_t kMaxUndoDepth = 4;
+    static constexpr uint64_t kUndoTtlSec = 15;
     Table table;
     size_t total = 0;
     Chain chain;
-    Undo undo;
+    std::deque<Undo> undoStack;
     std::map<Scope, Counters> metrics;
     std::vector<Suggestion> lastReasons;
+
+    Undo &pushUndo() {
+        undoStack.emplace_back();
+        while (undoStack.size() > kMaxUndoDepth) {
+            undoStack.pop_front();
+        }
+        return undoStack.back();
+    }
+
+    Undo &curUndo() {
+        if (undoStack.empty()) {
+            undoStack.emplace_back();
+        }
+        return undoStack.back();
+    }
+
+    uint64_t lastUndoNow() const {
+        return undoStack.empty() ? 0ULL : undoStack.back().now;
+    }
 
     detail::AdaptiveOrder adaptive;
     SceneState scene;
@@ -488,7 +510,7 @@ struct PinyinHabitMemory::Impl {
         scene = {};
         resetLinks();
         ++generation;
-        undo = {};
+        undoStack.clear();
         chain = {};
         lastReasons.clear();
     }
@@ -505,7 +527,7 @@ struct PinyinHabitMemory::Impl {
             };
             std::vector<Victim> victims;
             victims.reserve(total);
-            const auto now = undo.now;
+            const auto now = lastUndoNow();
             for (const auto &[key, list] : table) {
                 for (size_t i = 0; i < list.size(); ++i) {
                     const auto &e = list[i];
@@ -555,8 +577,9 @@ struct PinyinHabitMemory::Impl {
         const Scene training = scene.direct && scene.remaining
                                    ? scene.topic : Scene::None;
         auto &list = table[key];
-        if (!undo.buckets.contains(key))
-            undo.buckets.emplace(key, list);
+        auto &u = curUndo();
+        if (!u.buckets.contains(key))
+            u.buckets.emplace(key, list);
         for (auto &e : list) {
             if (e.word == entry.word && e.before == entry.before &&
                 e.code == entry.code &&
@@ -632,12 +655,13 @@ struct PinyinHabitMemory::Impl {
             const bool shortened =
                 !shown.predict && !raw.empty() && keys > raw.size() &&
                 (shown.baseline.empty() || shown.baseline.front() != word);
-            undo.accepted = picked || shortened;
+            auto &u = curUndo();
+            u.accepted = picked || shortened;
             if (shortened)
                 ++m.shortcuts;
             if (picked)
                 m.predictedChars += count(word);
-            if (undo.accepted && !s.pinyin.empty()) {
+            if (u.accepted && !s.pinyin.empty()) {
                 // Full-spelling equivalent. Selection itself costs one tap.
                 const size_t cost = raw.size() + 1;
                 if (keys > cost)
@@ -673,14 +697,15 @@ struct PinyinHabitMemory::Impl {
     // top winner strongly and gently discount skipped rank 1..2 personal habits.
     void reconsider(const Scope &scope, const Exposure &shown,
                     std::string_view raw, std::string_view py) {
+        auto &u = curUndo();
         if (shown.displayed.empty() || shown.personal.empty() ||
-            shown.displayed.front() == undo.chosen)
+            shown.displayed.front() == u.chosen)
             return;
         const bool checkComposition = (raw.size() >= 2 && spells(raw, py));
         const size_t limit = std::min<size_t>(3, shown.displayed.size());
         for (size_t rankIdx = 0; rankIdx < limit; ++rankIdx) {
             const auto &dispWord = shown.displayed[rankIdx];
-            if (dispWord == undo.chosen)
+            if (dispWord == u.chosen)
                 break;
             auto skipped = std::ranges::find(shown.personal, dispWord,
                                              &Suggestion::word);
@@ -693,12 +718,12 @@ struct PinyinHabitMemory::Impl {
             if (!isPromotedTop && !checkComposition && !shown.predict)
                 continue;
             const bool contextual = skipped->reasons & ContextMatch;
-            if (contextual && undo.prefix.empty())
+            if (contextual && u.prefix.empty())
                 continue;
             if (!contextual && raw.empty())
                 continue;
             const Key key{scope, contextual
-                                     ? nextBucketKey(undo.prefix)
+                                     ? nextBucketKey(u.prefix)
                                      : "A" + std::string(raw.substr(0, 1))};
             auto it = table.find(key);
             if (it == table.end())
@@ -716,17 +741,17 @@ struct PinyinHabitMemory::Impl {
                         continue;
                 } else {
                     const auto available =
-                        std::min(count(undo.prefix), count(e.before));
+                        std::min(count(u.prefix), count(e.before));
                     size_t matchLen = available;
                     while (matchLen &&
-                           !undo.prefix.ends_with(tail(e.before, matchLen)))
+                           !u.prefix.ends_with(tail(e.before, matchLen)))
                         --matchLen;
                     if (matchLen == 0 ||
                         (matchLen < available && (matchLen < 2 || !e.durable())))
                         continue;
                 }
-                if (!undo.buckets.contains(key))
-                    undo.buckets.emplace(key, it->second);
+                if (!u.buckets.contains(key))
+                    u.buckets.emplace(key, it->second);
                 e.recent *= recScale;
                 e.rejection = std::min(6.f, e.rejection + rejDelta);
             }
@@ -743,6 +768,7 @@ struct PinyinHabitMemory::Impl {
             shown.personal.empty() || top3(shown.displayed, actualWord)) {
             return;
         }
+        auto &u = curUndo();
         const size_t limit = std::min<size_t>(3, shown.displayed.size());
         auto applyInBucket = [&](const Key &key, std::string_view w,
                                  std::string_view py, float rejDelta,
@@ -761,8 +787,8 @@ struct PinyinHabitMemory::Impl {
                 if (!matchEntry(e)) {
                     continue;
                 }
-                if (!undo.buckets.contains(key)) {
-                    undo.buckets.emplace(key, it->second);
+                if (!u.buckets.contains(key)) {
+                    u.buckets.emplace(key, it->second);
                 }
                 e.recent *= recScale;
                 e.rejection = std::min(6.f, e.rejection + rejDelta);
@@ -780,16 +806,16 @@ struct PinyinHabitMemory::Impl {
             }
             const float rejDelta = (rankIdx == 0) ? .35f : .18f;
             const float recScale = (rankIdx == 0) ? .80f : .90f;
-            if ((skipped->reasons & ContextMatch) && !undo.prefix.empty()) {
+            if ((skipped->reasons & ContextMatch) && !u.prefix.empty()) {
                 const auto matchBefore = [&](const Entry &e) {
                     if (e.before.empty() || !e.previous.empty()) {
                         return false;
                     }
                     const auto available =
-                        std::min(count(undo.prefix), count(e.before));
+                        std::min(count(u.prefix), count(e.before));
                     size_t matchLen = available;
                     while (matchLen &&
-                           !undo.prefix.ends_with(tail(e.before, matchLen))) {
+                           !u.prefix.ends_with(tail(e.before, matchLen))) {
                         --matchLen;
                     }
                     return matchLen > 0 &&
@@ -797,12 +823,12 @@ struct PinyinHabitMemory::Impl {
                             (matchLen >= 2 && e.durable()));
                 };
                 applyInBucket(
-                    Key{scope, "N" + std::string(tail(undo.prefix, 1))},
+                    Key{scope, "N" + std::string(tail(u.prefix, 1))},
                     skipped->word, skipped->pinyin, rejDelta, recScale,
                     matchBefore);
-                if (count(undo.prefix) >= 2) {
+                if (count(u.prefix) >= 2) {
                     applyInBucket(
-                        Key{scope, "N" + std::string(tail(undo.prefix, 2))},
+                        Key{scope, "N" + std::string(tail(u.prefix, 2))},
                         skipped->word, skipped->pinyin, rejDelta, recScale,
                         matchBefore);
                 }
@@ -965,8 +991,7 @@ uint64_t PinyinHabitMemory::commit(const Context &ctx, std::string_view before,
     }
     const Scope scope{ctx.app, ctx.role};
     d->evictMetricIfFull(scope);
-    auto &u = d->undo;
-    u = {};
+    auto &u = d->pushUndo();
     u.id = ++d->nextId;
     u.now = ctx.now;
     u.scope = scope;
@@ -1175,10 +1200,14 @@ uint64_t PinyinHabitMemory::commit(const Context &ctx, std::string_view before,
 }
 
 bool PinyinHabitMemory::undo(uint64_t id, const Context &ctx) {
-    if (!id || id != d->undo.id || d->undo.scope != Scope{ctx.app, ctx.role} ||
-        age(ctx.now, d->undo.now) > 8)
+    if (!id || d->undoStack.empty())
         return false;
-    auto u = std::exchange(d->undo, {});
+    const auto &top = d->undoStack.back();
+    if (id != top.id || top.scope != Scope{ctx.app, ctx.role} ||
+        age(ctx.now, top.now) > Impl::kUndoTtlSec)
+        return false;
+    auto u = std::move(d->undoStack.back());
+    d->undoStack.pop_back();
     d->adaptive.undo(u.accepted);
     bool penalized = false;
     for (auto &[key, old] : u.buckets) {
@@ -1751,8 +1780,7 @@ uint64_t PinyinHabitMemory::acceptOpener(const Context &ctx,
         return 0;
     const Scope scope{ctx.app, ctx.role};
     d->evictMetricIfFull(scope);
-    auto &u = d->undo;
-    u = {};
+    auto &u = d->pushUndo();
     u.id = ++d->nextId;
     u.now = ctx.now;
     u.scope = scope;
@@ -1829,7 +1857,7 @@ void PinyinHabitMemory::breakSequence() {
     d->adaptive.reset();
     d->scene = {};
     d->chain = {};
-    d->undo = {};
+    d->undoStack.clear();
 }
 
 void PinyinHabitMemory::clearSession() {
@@ -1885,7 +1913,7 @@ void PinyinHabitMemory::clearApp(std::string_view app) {
 void PinyinHabitMemory::mergeApp(std::string_view from, std::string_view to) {
     if (from == to || !validApp(to))
         return;
-    const uint64_t savedNow = d->undo.now;
+    const uint64_t savedNow = d->lastUndoNow();
     d->invalidate();
     d->adaptive.merge(from, to);
     const std::string fromStr(from);

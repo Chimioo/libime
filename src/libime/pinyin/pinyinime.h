@@ -89,7 +89,7 @@ public:
 
     PinyinPersonalProfile &personalProfile();
     const PinyinPersonalProfile &personalProfile() const;
-    void loadPersonalProfile(std::istream &in);
+    bool loadPersonalProfile(std::istream &in);
     void savePersonalProfile(std::ostream &out) const;
     void clearPersonalProfile();
     void forgetPersonalWord(std::string_view word);

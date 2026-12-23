@@ -671,9 +671,9 @@ public:
         uint64_t lastTick = 0;
         uint64_t lastEpochSec = 0;
         bool isolated = true;
-        // The historical "isolated" flag was on even without a user choice.
-        // Keep local history intact, but pool new Living observations by role.
-        bool predictionIsolated = false;
+        // Isolate Living predictions per app by default for privacy; users can
+        // explicitly opt an app into the shared "*" pool via setPredictionIsolated.
+        bool predictionIsolated = true;
         std::string mergedTarget;
         float searchRoleEma = 0.0F;
         float sendRoleEma = 0.0F;
@@ -3135,7 +3135,11 @@ PinyinLivingModel::Context PinyinPersonalProfile::livingContext() const {
     const int peer = d_ptr->livingPeer_;
     if (peer) return {activeApp(), hctx.role, hctx.now, peer};
     const auto it = d_ptr->appProfiles_.find(hctx.app);
-    if (it == d_ptr->appProfiles_.end() || !it->second.predictionIsolated) {
+    const bool predIso =
+        (it == d_ptr->appProfiles_.end())
+            ? true
+            : (it->second.isolated && it->second.predictionIsolated);
+    if (!predIso) {
         hctx.app = "*";
     }
     return {std::move(hctx.app), hctx.role, hctx.now, 0};
@@ -4449,16 +4453,18 @@ std::string PinyinPersonalProfile::exportDashboardJson() const {
     return os.str();
 }
 
-void PinyinPersonalProfile::load(std::istream &in) {
-    clear();
+bool PinyinPersonalProfile::load(std::istream &in) {
+    // Validate magic header BEFORE clearing existing in-memory state so a
+    // corrupted or truncated stream never wipes live user data.
     std::string line;
     if (!std::getline(in, line) ||
         (line != kFileMagicV1 && line != kFileMagicV2 &&
          line != kFileMagicV3 && line != kFileMagicV4 &&
          line != kFileMagicV5 && line != kFileMagicV6 &&
          line != kFileMagicV7 && line != kFileMagicV8)) {
-        return;
+        return false;
     }
+    clear();
     const bool isV3OrNewer =
         (line == kFileMagicV3 || line == kFileMagicV4 ||
          line == kFileMagicV5 || line == kFileMagicV6 ||
@@ -4711,8 +4717,13 @@ void PinyinPersonalProfile::load(std::istream &in) {
                         std::clamp(std::stof(charsEmaStr), 1.0F, 24.0F);
                 }
                 std::string predictionFlag;
-                prof.predictionIsolated = prof.isolated &&
-                    std::getline(iss, predictionFlag, '\t') && predictionFlag == "1";
+                if (std::getline(iss, predictionFlag, '\t') &&
+                    !predictionFlag.empty()) {
+                    prof.predictionIsolated =
+                        prof.isolated && (predictionFlag == "1");
+                } else {
+                    prof.predictionIsolated = prof.isolated;
+                }
             } catch (...) {
                 continue;
             }
@@ -4785,6 +4796,7 @@ void PinyinPersonalProfile::load(std::istream &in) {
     d_ptr->rebuildEncodedMirror();
     d_ptr->refreshPrefScope();
     d_ptr->scoringRevision_++;
+    return !in.bad();
 }
 
 void PinyinPersonalProfile::save(std::ostream &out) const {

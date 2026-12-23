@@ -427,6 +427,41 @@ PinyinPrediction::predictWithScore(const State &state,
                     }
                 }
                 pruneEchoes(items);
+                // Preserve Living's calibrated distribution while applying a
+                // lightweight, bounded rerank for active ephemeral entities
+                // (<= +0.35 log10) and burst-free Mio-HBT persona/topic signals
+                // (<= +0.25 log10, combined <= +0.45 log10) on multi-char words.
+                const auto &twin = d->personal_->userTwin();
+                const bool hasEph = d->personal_->ephemeralEntityCount() > 0;
+                if (twin.enabled() || hasEph) {
+                    const uint64_t cachedNow = d->personal_->twinContext().now;
+                    for (auto &row : items) {
+                        const auto &w = std::get<0>(row);
+                        if (fcitx::utf8::length(w) < 2) {
+                            continue;
+                        }
+                        float extra = 0.0F;
+                        if (hasEph) {
+                            const float eph =
+                                d->personal_->scoreEphemeralEntity(w);
+                            if (eph > 0.01F) {
+                                extra += std::min(0.35F, eph * 0.25F);
+                            }
+                        }
+                        if (twin.enabled()) {
+                            const float tScore = twin.scoreCandidateTwinFast(
+                                w, cachedNow, /*isPredict=*/true);
+                            if (tScore > 0.01F) {
+                                extra += std::min(0.25F, tScore * 0.30F);
+                            }
+                        }
+                        if (extra > 1e-4F) {
+                            extra = std::min(0.45F, extra);
+                            std::get<1>(row) = std::min(
+                                -0.05F + scoreAdjust, std::get<1>(row) + extra);
+                        }
+                    }
+                }
                 std::ranges::sort(items, cmp);
                 if (maxSize && items.size() > maxSize) items.resize(maxSize);
                 return;

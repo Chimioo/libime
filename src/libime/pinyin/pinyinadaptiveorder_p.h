@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <istream>
 #include <memory>
 #include <ostream>
@@ -89,10 +90,17 @@ class AdaptiveOrder {
         Row *slot = nullptr;
         Row old;
     };
+    struct StepUndo {
+        Window previous;
+        std::array<Change, orders> changes{};
+        size_t changed = 0;
+    };
+    static constexpr size_t kMaxUndoDepth = 4;
     std::unique_ptr<Table> table;
     Window recent, previous;
     std::array<Change, orders> changes{};
     size_t changed = 0;
+    std::deque<StepUndo> undoLog;
 
     // Validate continuity against the actual engine history. Never extend
     // the window from pasted editor text or across apps, roles or boundaries.
@@ -165,11 +173,16 @@ public:
         recent = previous = {};
         changed = 0;
         changes = {};
+        undoLog.clear();
     }
     void startCommit() {
         previous = recent;
         recent = {};
         changed = 0;
+        undoLog.push_back(StepUndo{previous, {}, 0});
+        while (undoLog.size() > kMaxUndoDepth) {
+            undoLog.pop_front();
+        }
     }
     void advanceContext(const Context &ctx, std::string_view before,
                         std::string_view word) {
@@ -204,6 +217,7 @@ public:
         }
         const bool linked = continuous(ctx, before);
         startCommit();
+        auto &curStep = undoLog.back();
         const auto &history = previous.words;
         Key next;
         next.setOwner(ctx.app, ctx.role);
@@ -219,6 +233,7 @@ public:
             }
             if (!prefixOk || !key.append(word)) break;
             Row &r = slot(key, ctx.now);
+            curStep.changes[curStep.changed++] = {&r, r};
             changes[changed++] = {&r, r};
             const float prior = r.hits && r.key == key ? r.weight(ctx.now) : 0;
             if (prior < .05f) r = Row{key};
@@ -231,13 +246,20 @@ public:
     }
 
     void undo(bool rejected) {
-        while (changed) {
-            auto &c = changes[--changed];
+        if (undoLog.empty()) {
+            return;
+        }
+        auto step = std::move(undoLog.back());
+        undoLog.pop_back();
+        while (step.changed) {
+            auto &c = step.changes[--step.changed];
             if (rejected && c.old.hits && c.old.key == c.slot->key)
                 c.old.mass *= .5f;
             *c.slot = c.old;
         }
-        recent = previous;
+        recent = step.previous;
+        previous = undoLog.empty() ? Window{} : undoLog.back().previous;
+        changed = 0;
     }
 
     void rerank(const Context &ctx, std::string_view before, float trust,

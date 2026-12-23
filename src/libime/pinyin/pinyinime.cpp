@@ -306,9 +306,9 @@ const PinyinPersonalProfile &PinyinIME::personalProfile() const {
     return d->personalProfile_;
 }
 
-void PinyinIME::loadPersonalProfile(std::istream &in) {
+bool PinyinIME::loadPersonalProfile(std::istream &in) {
     FCITX_D();
-    d->personalProfile_.load(in);
+    return d->personalProfile_.load(in);
 }
 
 void PinyinIME::savePersonalProfile(std::ostream &out) const {

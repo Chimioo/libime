@@ -49,7 +49,8 @@ constexpr size_t kMaxL3aBUser = 4096;
 
 // v2 dev-calibrated parameters (verified on held-out test & cold-start curve)
 constexpr float kWarmupTokens = 2000.0F;
-constexpr float kMaxDeltaRatio = 0.65F;
+constexpr float kMaxDeltaRatio = 0.55F;
+constexpr float kMaxL3LogitOffset = 1.25F;
 constexpr float kL3Lr = 0.004F;
 constexpr float kL3Decay = 0.9990F;
 constexpr float kL2SurpriseThresh = 0.35F;
@@ -948,6 +949,7 @@ void syncKVCache(const ModelData &m, KVCache &kv, StepScratch &scBuf,
 struct L1Bucket {
     int total = 0;
     std::unordered_map<std::string, int> counts;
+    std::unordered_map<std::string, uint8_t> ignored;
 };
 
 struct L1State {
@@ -1141,6 +1143,7 @@ struct L1State {
             if (b.counts.size() < kMaxL1Followers ||
                 b.counts.contains(nextWord)) {
                 b.counts[nextWord]++;
+                b.ignored.erase(nextWord);
                 b.total++;
                 undo.transitions.emplace_back(ord - 1, std::move(key), nextWord);
             }
@@ -1208,6 +1211,7 @@ struct L1State {
                     continue;
                 }
                 auto cit = it->second.counts.find(w);
+                it->second.ignored.erase(w);
                 if (cit != it->second.counts.end()) {
                     it->second.total =
                         std::max(0, it->second.total - cit->second);
@@ -2363,12 +2367,82 @@ struct AssocGraph {
     }
 };
 
+struct ExposurePenalty {
+    struct Entry {
+        uint16_t ignoredCount = 0;
+        uint64_t lastSec = 0;
+    };
+    static constexpr size_t kMaxEntries = 512;
+    std::unordered_map<std::string, Entry, TransparentStrHash, TransparentStrEq>
+        entries;
+
+    void recordIgnored(std::string_view word, uint64_t now, bool isTop1) {
+        if (word.empty()) {
+            return;
+        }
+        auto it = entries.find(word);
+        if (it == entries.end()) {
+            if (entries.size() >= kMaxEntries) {
+                auto oldest = entries.begin();
+                for (auto cur = entries.begin(); cur != entries.end(); ++cur) {
+                    if (cur->second.lastSec < oldest->second.lastSec) {
+                        oldest = cur;
+                    }
+                }
+                entries.erase(oldest);
+            }
+            entries.emplace(
+                std::string(word),
+                Entry{static_cast<uint16_t>(isTop1 ? 2U : 1U), now});
+            return;
+        }
+        if (now > it->second.lastSec) {
+            const float halfLives =
+                static_cast<float>(now - it->second.lastSec) / (12.0F * 3600.0F);
+            if (halfLives >= 0.5F) {
+                it->second.ignoredCount = static_cast<uint16_t>(
+                    static_cast<float>(it->second.ignoredCount) *
+                    std::exp2(-halfLives));
+            }
+        }
+        it->second.ignoredCount = static_cast<uint16_t>(std::min<uint32_t>(
+            32U, static_cast<uint32_t>(it->second.ignoredCount) +
+                     (isTop1 ? 2U : 1U)));
+        it->second.lastSec = now;
+    }
+
+    void clearWord(std::string_view word) {
+        auto it = entries.find(word);
+        if (it != entries.end()) {
+            entries.erase(it);
+        }
+    }
+
+    float logitPenalty(std::string_view word, uint64_t now) const {
+        auto it = entries.find(word);
+        if (it == entries.end() || it->second.ignoredCount < 3U) {
+            return 0.0F;
+        }
+        float eff = static_cast<float>(it->second.ignoredCount);
+        if (now > it->second.lastSec) {
+            const float halfLives =
+                static_cast<float>(now - it->second.lastSec) / (12.0F * 3600.0F);
+            eff *= std::exp2(-halfLives);
+        }
+        if (eff < 2.5F) {
+            return 0.0F;
+        }
+        return -std::min(1.20F, (eff - 2.0F) * 0.25F);
+    }
+};
+
 struct ScopeState {
     Continuations tails;
     AssocGraph assoc;
     PersonalLexicon lexicon;
     IntentMemory intent;
     ExpressionStyle style;
+    ExposurePenalty exposurePenalty;
     uint64_t lastTouch = 0;
     L1State l1;
     L2State l2;
@@ -2694,6 +2768,22 @@ struct PinyinLivingModel::Impl {
                 }
             }
         }
+        // Re-clamp combined query delta (local L3a + peer/shared fallback)
+        // relative to frozen L0 qBase so fallback never exceeds kMaxDeltaRatio.
+        float qn2 = 1e-8F;
+        float dn2 = 0.0F;
+        for (int i = 0; i < m.dEmb; ++i) {
+            const float d = qOut[i] - qBase[i];
+            qn2 += qBase[i] * qBase[i];
+            dn2 += d * d;
+        }
+        const float maxD2 = kMaxDeltaRatio * kMaxDeltaRatio * qn2;
+        if (dn2 > maxD2 && dn2 > 1e-12F) {
+            const float sc = std::sqrt(maxD2 / dn2);
+            for (int i = 0; i < m.dEmb; ++i) {
+                qOut[i] = qBase[i] + (qOut[i] - qBase[i]) * sc;
+            }
+        }
     }
 
     std::vector<std::string> composeTokens(
@@ -2792,6 +2882,7 @@ struct PinyinLivingModel::Impl {
                 runStep(*m, kv, scratch, w);
                 continue;
             }
+            st.exposurePenalty.clearWord(w);
             const int wid = m->lookupWord(w);
             const bool isInVocab = (wid > 0 && wid < m->unkId);
             std::string segPy = segsWithPy[si].second;
@@ -3108,6 +3199,70 @@ uint64_t PinyinLivingModel::observeCommitSegments(
                                        isPredictionPick);
 }
 
+void PinyinLivingModel::observePredictionIgnored(
+    const Context &ctx, std::span<const std::string> priorWords,
+    std::span<const std::string> displayedTop,
+    std::string_view actualCommitted) {
+    auto m = d_->getModel();
+    if (!m || ctx.role == 1 || displayedTop.empty() ||
+        actualCommitted.empty()) {
+        return;
+    }
+    const size_t limit = std::min<size_t>(3, displayedTop.size());
+    for (size_t i = 0; i < limit; ++i) {
+        if (displayedTop[i] == actualCommitted) {
+            return;
+        }
+    }
+    const auto scopeKey = Impl::normalizeScope(ctx);
+    auto &st = d_->getOrCreateScope(*m, scopeKey, ctx.now);
+    std::vector<std::string> tokens;
+    if (!priorWords.empty()) {
+        tokens.reserve(priorWords.size() + 4);
+        for (const auto &pw : priorWords) {
+            auto segs = m->segmentForLiving(pw);
+            for (auto &s : segs) {
+                tokens.push_back(std::move(s));
+            }
+        }
+    }
+    const size_t nTok = tokens.size();
+    for (size_t rank = 0; rank < limit; ++rank) {
+        const auto &w = displayedTop[rank];
+        if (w.empty() || w == actualCommitted || d_->blockedWords.contains(w)) {
+            continue;
+        }
+        const bool isTop1 = (rank == 0);
+        // 1) Dampen L1 transition if this displayed word came from current context
+        for (int ord = 1; ord <= 3; ++ord) {
+            if (nTok < static_cast<size_t>(ord)) {
+                break;
+            }
+            const auto key = L1State::joinKey(
+                tokens, nTok - static_cast<size_t>(ord),
+                static_cast<size_t>(ord));
+            auto it = st.l1.orders[ord - 1].find(key);
+            if (it != st.l1.orders[ord - 1].end() &&
+                it->second.counts.contains(w)) {
+                auto &ig = it->second.ignored[w];
+                ig = static_cast<uint8_t>(
+                    std::min<int>(16, static_cast<int>(ig) + (isTop1 ? 2 : 1)));
+            }
+        }
+        // 2) Gently pull positive L3a bUser back toward 0
+        const int wid = m->lookupWord(w);
+        if (wid > 0 && wid < m->unkId) {
+            if (auto bit = st.l3a.bUser.find(wid);
+                bit != st.l3a.bUser.end() && bit->second > 0.0F) {
+                const float pull = isTop1 ? 0.08F : 0.04F;
+                bit->second = std::max(0.0F, bit->second - pull);
+            }
+        }
+        // 3) Track bounded short-term exposure penalty (kicks in after >=3 ignores)
+        st.exposurePenalty.recordIgnored(w, ctx.now, isTop1);
+    }
+}
+
 std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
     const Context &ctx, std::span<const std::string> sentenceWords,
     std::span<const std::string_view> nativeCandidates, size_t maxResults,
@@ -3236,17 +3391,44 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
             }
         }
     }
-    const float qSc = quantizeVec(sc.qAdapt.data(), m->dEmb, sc.qq.data());
+    const float qBaseSc =
+        quantizeVec(d_->kv.lastQ.data(), m->dEmb, sc.qq.data());
+    std::vector<float> qDeltaBuf(static_cast<size_t>(m->dEmb), 0.0F);
+    float maxAbsDelta = 0.0F;
+    for (int i = 0; i < m->dEmb; ++i) {
+        const float dv = sc.qAdapt[i] - d_->kv.lastQ[i];
+        qDeltaBuf[i] = dv;
+        maxAbsDelta = std::max(maxAbsDelta, std::fabs(dv));
+    }
+    const bool hasQueryDelta = (maxAbsDelta > 1e-5F);
+    std::vector<int8_t> qqDelta;
+    float qDeltaSc = 0.0F;
+    if (hasQueryDelta) {
+        qqDelta.resize(static_cast<size_t>(m->dEmb));
+        qDeltaSc = quantizeVec(qDeltaBuf.data(), m->dEmb, qqDelta.data());
+    }
+    const bool hasExpPen = (st && !st->exposurePenalty.entries.empty());
     sc.logits.resize(sc.pool.size());
     float peak = -1e30F;
     for (size_t i = 0; i < sc.pool.size(); ++i) {
         const int id = sc.pool[i];
+        const float zBase =
+            m->effEmb.dotRowI8(id, sc.qq.data(), qBaseSc) + m->outBias[id];
         // wordBias already applies warmup and confirmation shrinkage.
-        // Limit the extra zero-key preference to one natural-log unit.
+        // Clamp combined L3a (query adaptation + wordBias) offset relative to
+        // frozen L0 within [-kMaxL3LogitOffset, +kMaxL3LogitOffset] nat!
         const float bias = std::clamp(4.0F * effWordBias(id), -1.0F, 1.0F);
-        float z = m->effEmb.dotRowI8(id, sc.qq.data(), qSc) + m->outBias[id] + bias;
+        const float zQueryDelta =
+            hasQueryDelta ? m->effEmb.dotRowI8(id, qqDelta.data(), qDeltaSc)
+                          : 0.0F;
+        const float l3Delta = std::clamp(zQueryDelta + bias, -kMaxL3LogitOffset,
+                                         kMaxL3LogitOffset);
+        float z = zBase + l3Delta;
         if (!assocBoost.empty()) {
             if (auto it = assocBoost.find(id); it != assocBoost.end()) z += it->second;
+        }
+        if (hasExpPen && id > 0 && id < m->unkId) {
+            z += st->exposurePenalty.logitPenalty(m->words[id], ctx.now);
         }
         sc.logits[i] = z;
         if (z > peak) {
@@ -3327,33 +3509,45 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
             const auto &b = *suffixes[i];
             const int mh = kL1MinHits[i];
             // Sum ONLY eligible followers so filtered-out 1-hit entries never
-            // silently leak probability mass!
-            int eligibleTotal = 0;
+            // silently leak probability mass! Apply L1 exposure-ignore damping.
+            auto effectiveCount = [&](const std::string &w, int cnt) -> float {
+                auto igIt = b.ignored.find(w);
+                if (igIt == b.ignored.end() || igIt->second == 0) {
+                    return static_cast<float>(cnt);
+                }
+                return static_cast<float>(cnt) /
+                       (1.0F + 0.35F * static_cast<float>(igIt->second));
+            };
+            float eligibleTotal = 0.0F;
             int eligibleDistinct = 0;
             for (const auto &[w, cnt] : b.counts) {
                 if (cnt < mh || d_->blockedWords.contains(w)) {
                     continue;
                 }
+                const float effCnt = effectiveCount(w, cnt);
+                if (effCnt < 0.75F) {
+                    continue;
+                }
                 const int wid = m->lookupWord(w);
                 if (wid > 0 && wid < m->unkId) {
-                    eligibleTotal += cnt;
+                    eligibleTotal += effCnt;
                     ++eligibleDistinct;
                 } else {
                     auto wit = st->l1.wordClauses.find(w);
                     if (wit != st->l1.wordClauses.end() && wit->second >= 2) {
-                        eligibleTotal += cnt;
+                        eligibleTotal += effCnt;
                         ++eligibleDistinct;
                     }
                 }
             }
-            if (eligibleTotal == 0) {
+            if (eligibleTotal <= 0.0F) {
                 continue;
             }
             // A typed transition can be present at all three suffix orders
             // and in L2. Discount correlated counts for zero-key only.
             const float alpha = 3.0F * (kL1Alphas[i] +
                 kL1Betas[i] * static_cast<float>(eligibleDistinct));
-            const float denom = static_cast<float>(eligibleTotal) + alpha;
+            const float denom = eligibleTotal + alpha;
             const float scale = alpha / denom;
             probScale *= scale;
             for (auto &[_, pr] : oovProbs) {
@@ -3365,16 +3559,19 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
                 if (cnt < mh || d_->blockedWords.contains(w)) {
                     continue;
                 }
+                const float effCnt = effectiveCount(w, cnt);
+                if (effCnt < 0.75F) {
+                    continue;
+                }
                 const int wid = m->lookupWord(w);
                 if (wid > 0 && wid < m->unkId) {
                     addId(wid);
-                    sc.flatProbs[wid] +=
-                        (static_cast<float>(cnt) * invD) * invProbScale;
+                    sc.flatProbs[wid] += (effCnt * invD) * invProbScale;
                     personalTag.insert(w);
                 } else {
                     auto wit = st->l1.wordClauses.find(w);
                     if (wit != st->l1.wordClauses.end() && wit->second >= 2) {
-                        oovProbs[w] += static_cast<float>(cnt) * invD;
+                        oovProbs[w] += effCnt * invD;
                         personalTag.insert(w);
                     }
                 }
@@ -3444,7 +3641,14 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
                 {w, m->pinyins[wid], topVocab[i].first, isPers, false});
         }
     }
-    for (const auto &[txt, pr] : oovProbs) {
+    for (const auto &[txt, prRaw] : oovProbs) {
+        float pr = prRaw;
+        if (hasExpPen) {
+            const float pen = st->exposurePenalty.logitPenalty(txt, ctx.now);
+            if (pen < 0.0F) {
+                pr *= std::exp(pen);
+            }
+        }
         if (pr >= 0.015F && !d_->blockedWords.contains(txt)) {
             std::string py;
             if (st) {
@@ -3586,13 +3790,35 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::completePrefix(
 
     float probScale = 1.0F;
     if (!sc.pool.empty()) {
-        const float qSc = quantizeVec(sc.qAdapt.data(), m->dEmb, sc.qq.data());
+        const float qBaseSc =
+            quantizeVec(d_->kv.lastQ.data(), m->dEmb, sc.qq.data());
+        std::vector<float> qDeltaBuf(static_cast<size_t>(m->dEmb), 0.0F);
+        float maxAbsDelta = 0.0F;
+        for (int i = 0; i < m->dEmb; ++i) {
+            const float dv = sc.qAdapt[i] - d_->kv.lastQ[i];
+            qDeltaBuf[i] = dv;
+            maxAbsDelta = std::max(maxAbsDelta, std::fabs(dv));
+        }
+        const bool hasQueryDelta = (maxAbsDelta > 1e-5F);
+        std::vector<int8_t> qqDelta;
+        float qDeltaSc = 0.0F;
+        if (hasQueryDelta) {
+            qqDelta.resize(static_cast<size_t>(m->dEmb));
+            qDeltaSc = quantizeVec(qDeltaBuf.data(), m->dEmb, qqDelta.data());
+        }
         sc.logits.resize(sc.pool.size());
         float peak = -1e30F;
         for (size_t i = 0; i < sc.pool.size(); ++i) {
             const int id = sc.pool[i];
-            const float z = m->effEmb.dotRowI8(id, sc.qq.data(), qSc) +
-                            m->outBias[id] + effWordBias(id);
+            const float zBase = m->effEmb.dotRowI8(id, sc.qq.data(), qBaseSc) +
+                                m->outBias[id];
+            const float bias = std::clamp(effWordBias(id), -1.0F, 1.0F);
+            const float zDelta =
+                hasQueryDelta ? m->effEmb.dotRowI8(id, qqDelta.data(), qDeltaSc)
+                              : 0.0F;
+            const float z = zBase + std::clamp(zDelta + bias,
+                                               -kMaxL3LogitOffset,
+                                               kMaxL3LogitOffset);
             sc.logits[i] = z;
             if (z > peak) {
                 peak = z;
@@ -3790,7 +4016,7 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::recallInitials(
             float z = tokens.empty() ? -std::log1p(static_cast<float>(id))
                                      : m->effEmb.dotRowI8(id, sc.qq.data(), scale) +
                                            m->outBias[id];
-            if (st) z += st->l3a.wordBias(id);
+            if (st) z += std::clamp(st->l3a.wordBias(id), -1.0F, 1.0F);
             if (st || key.peer) z += d_->styleLift(key, st, id, tokens.empty());
             if (id == intent.first) z += 2.0F * intent.second;
             scores.emplace_back(z, id);
@@ -3936,12 +4162,14 @@ void PinyinLivingModel::scoreCandidatesBatch(
         if (wid > 0 && wid < m->unkId) {
             float z = m->effEmb.dotRowI8(wid, sc.qq.data(), qSc) +
                       m->outBias[wid];
+            float b = 0.0F;
             if (st) {
-                z += st->l3a.wordBias(wid);
+                b += st->l3a.wordBias(wid);
             }
             if (sharedFb) {
-                z += fbWeight * sharedFb->l3a.wordBias(wid);
+                b += fbWeight * sharedFb->l3a.wordBias(wid);
             }
+            z += std::clamp(b, -1.0F, 1.0F);
             zVals[i] = z;
             validZs.push_back(z);
         }
@@ -4063,6 +4291,7 @@ void PinyinLivingModel::forgetWord(std::string_view word) {
             if (wid > 0 && wid < m->unkId) st.assoc.forget(wid);
         }
         st.lexicon.forget(word);
+        st.exposurePenalty.clearWord(word);
         st.l1.forget(word);
         st.l2.forget(word);
         if (wid > 0) {

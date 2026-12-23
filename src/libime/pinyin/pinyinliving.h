@@ -84,6 +84,14 @@ public:
             committedWordsWithPinyin,
         bool isPredictionPick = false);
 
+    /// Apply gentle negative feedback when top-ranked zero-input predictions
+    /// were displayed to the user and ignored in favor of a manually typed
+    /// commit outside the displayed top-3.
+    void observePredictionIgnored(
+        const Context &ctx, std::span<const std::string> priorWords,
+        std::span<const std::string> displayedTop,
+        std::string_view actualCommitted);
+
     /// Zero-key next-word prediction fusing L0 INT8 + L1 + L2 + L3a with strict
     /// anti-echo gating. `nativeCandidates` are always scored alongside the
     /// Top-4096 shortlist and personal pools.

@@ -713,6 +713,92 @@ struct PinyinHabitMemory::Impl {
         }
     }
 
+    // Closed-loop negative feedback for zero-input prediction exposures:
+    // when top-3 displayed personal predictions were ignored in favor of a
+    // manually typed word outside top-3, gently dampen their recent strength
+    // and increment rejection (recorded in undo.buckets for exact rollback).
+    void penalizeIgnoredPrediction(const Scope &scope, const Exposure &shown,
+                                   std::string_view actualWord) {
+        if (!shown.predict || shown.displayed.empty() ||
+            shown.personal.empty() || top3(shown.displayed, actualWord)) {
+            return;
+        }
+        const size_t limit = std::min<size_t>(3, shown.displayed.size());
+        auto applyInBucket = [&](const Key &key, std::string_view w,
+                                 std::string_view py, float rejDelta,
+                                 float recScale, auto &&matchEntry) {
+            auto it = table.find(key);
+            if (it == table.end()) {
+                return;
+            }
+            for (auto &e : it->second) {
+                if (e.word != w) {
+                    continue;
+                }
+                if (!py.empty() && !e.pinyin.empty() && e.pinyin != py) {
+                    continue;
+                }
+                if (!matchEntry(e)) {
+                    continue;
+                }
+                if (!undo.buckets.contains(key)) {
+                    undo.buckets.emplace(key, it->second);
+                }
+                e.recent *= recScale;
+                e.rejection = std::min(6.f, e.rejection + rejDelta);
+            }
+        };
+        for (size_t rankIdx = 0; rankIdx < limit; ++rankIdx) {
+            const auto &dispWord = shown.displayed[rankIdx];
+            if (dispWord.empty() || dispWord == actualWord) {
+                continue;
+            }
+            auto skipped = std::ranges::find(shown.personal, dispWord,
+                                             &Suggestion::word);
+            if (skipped == shown.personal.end()) {
+                continue;
+            }
+            const float rejDelta = (rankIdx == 0) ? .35f : .18f;
+            const float recScale = (rankIdx == 0) ? .80f : .90f;
+            if ((skipped->reasons & ContextMatch) && !undo.prefix.empty()) {
+                const auto matchBefore = [&](const Entry &e) {
+                    if (e.before.empty() || !e.previous.empty()) {
+                        return false;
+                    }
+                    const auto available =
+                        std::min(count(undo.prefix), count(e.before));
+                    size_t matchLen = available;
+                    while (matchLen &&
+                           !undo.prefix.ends_with(tail(e.before, matchLen))) {
+                        --matchLen;
+                    }
+                    return matchLen > 0 &&
+                           (matchLen == available ||
+                            (matchLen >= 2 && e.durable()));
+                };
+                applyInBucket(
+                    Key{scope, "N" + std::string(tail(undo.prefix, 1))},
+                    skipped->word, skipped->pinyin, rejDelta, recScale,
+                    matchBefore);
+                if (count(undo.prefix) >= 2) {
+                    applyInBucket(
+                        Key{scope, "N" + std::string(tail(undo.prefix, 2))},
+                        skipped->word, skipped->pinyin, rejDelta, recScale,
+                        matchBefore);
+                }
+            }
+            if ((skipped->reasons & Trigram) &&
+                !shown.context.previous.empty()) {
+                applyInBucket(
+                    Key{scope, "T" + shown.context.previous}, skipped->word,
+                    skipped->pinyin, rejDelta, recScale, [&](const Entry &e) {
+                        return e.previous == shown.context.previous &&
+                               e.before == shown.context.penultimate;
+                    });
+            }
+        }
+    }
+
     // Exact two-word context and its one-word backoff share a bounded bucket.
     // Compute the conditional distribution before cutting to the top three.
     void predictTrigrams(const Context &ctx, float trust,
@@ -894,6 +980,10 @@ uint64_t PinyinHabitMemory::commit(const Context &ctx, std::string_view before,
     if (aligned && !prediction && composition && !composition->predict &&
         matches(scope, *composition, ctx, d->generation)) {
         d->reconsider(scope, *composition, raw, py);
+    }
+    if (!prediction && shown.predict &&
+        matches(scope, shown, ctx, d->generation)) {
+        d->penalizeIgnoredPrediction(scope, shown, word);
     }
     // Some editors report a turn start while the engine still has a
     // confirmed prefix. Use the same boundary as openers. Message sends

@@ -25,6 +25,7 @@
 #include "datrie.h"
 #include "historybigram.h"
 #include "languagemodel.h"
+#include "predictionfilter_p.h"
 #ifdef MIO_ENABLE_SMART_LEARNING
 #include "userlanguagemodel.h"
 #endif
@@ -133,7 +134,7 @@ Prediction::predictWithScore(const State &state,
         }
         size_t scanned = 0;
         trie.foreach(search, [&trie, &words, &staticWords, &staticPool,
-                              staticBudget, scanLimit,
+                              &sentence, staticBudget, scanLimit,
                               &scanned](DATrie<float>::value_type val,
                                         size_t len,
                                         DATrie<float>::position_type pos) {
@@ -145,6 +146,11 @@ Prediction::predictWithScore(const State &state,
             std::string buf;
             trie.suffix(buf, len, pos);
 #ifdef MIO_ENABLE_SMART_LEARNING
+            if (prediction_filter::isInvalidPredictionTarget(buf) ||
+                prediction_filter::isImmediateEchoForSentence(sentence, buf)) {
+                ++scanned;
+                return scanLimit == 0 || scanned < scanLimit;
+            }
             staticWords.insert(buf);
             if (!words.contains(buf)) {
                 if (staticBudget == 0) {
@@ -201,6 +207,10 @@ Prediction::predictWithScore(const State &state,
 #ifdef MIO_ENABLE_SMART_LEARNING
     temps.reserve(words.size());
     for (const auto &word : words) {
+        if (prediction_filter::isInvalidPredictionTarget(word) ||
+            prediction_filter::isImmediateEchoForSentence(sentence, word)) {
+            continue;
+        }
         const bool fromStatic = staticWords.contains(word);
         const int32_t rawBi =
             (d->bigram_ && !prevWord.empty())
@@ -247,6 +257,12 @@ Prediction::predictWithScore(const State &state,
             }
         } else if (isStaticOov) {
             continue;
+        }
+        if (prediction_filter::isShortWindowContentEcho(sentence, word)) {
+            if (!fromStatic) {
+                continue;
+            }
+            score -= 0.85F;
         }
         temps.emplace_back(word, score);
 #else

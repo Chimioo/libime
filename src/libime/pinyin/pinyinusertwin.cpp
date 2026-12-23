@@ -4094,14 +4094,17 @@ struct PinyinUserTwin::Impl {
     }
 
     static float scoreHpypEntry(const HpypEntry &he, float memCount,
-                                float memTables, uint64_t refNow) {
+                                float memTables, uint64_t refNow,
+                                bool includeBurst = true) {
         const uint64_t gap = ageSec(refNow, he.lastSec);
         const float ageDays = static_cast<float>(gap) / kDaySec;
         const float longDecay = std::exp(-ageDays / 90.0F);
         const float effCount = he.count * longDecay;
         const float effTables = he.tables * longDecay;
         const float effBurst =
-            he.burst * std::exp(-static_cast<float>(gap) / 600.0F);
+            includeBurst
+                ? (he.burst * std::exp(-static_cast<float>(gap) / 600.0F))
+                : 0.0F;
         // True discounted Pitman-Yor probability vs uniform backoff baseline G0:
         // avoids algebraic cancellation when G0 was proportional to tables/M.
         const float g0 = 1.0F / std::max(64.0F, memTables + 32.0F);
@@ -5851,7 +5854,8 @@ PinyinUserTwin::scoreCandidateTwin(std::string_view word,
                        ? d->lastEventSec
                        : std::max(nowEpochSec(), d->lastEventSec));
         out.hpyp = std::min(
-            0.55F, Impl::scoreHpypEntry(*hePtr, m.count, m.tables, refNow) *
+            0.55F, Impl::scoreHpypEntry(*hePtr, m.count, m.tables, refNow,
+                                        /*includeBurst=*/!isPredict) *
                        w[static_cast<size_t>(RerankChannel::Hpyp)]);
         const bool lastTbStale =
             d->lastEventSec == 0 ||

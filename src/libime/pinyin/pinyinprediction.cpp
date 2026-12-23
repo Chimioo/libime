@@ -30,6 +30,7 @@
 #include "libime/core/historybigram.h"
 #include "libime/core/languagemodel.h"
 #include "libime/core/prediction.h"
+#include "libime/core/predictionfilter_p.h"
 #include "libime/pinyin/pinyindictionary.h"
 #ifdef MIO_ENABLE_SMART_LEARNING
 #include "libime/pinyin/pinyinpersonalprofile.h"
@@ -51,10 +52,29 @@ PinyinPrediction::PinyinPrediction()
 PinyinPrediction::~PinyinPrediction() {}
 
 #ifdef MIO_ENABLE_SMART_LEARNING
+bool PinyinPrediction::isEchoCandidate(std::span<const std::string> sentence,
+                                       std::string_view candidate,
+                                       bool isDictSuffix) {
+    return prediction_filter::isImmediateEchoForSentence(sentence, candidate,
+                                                         isDictSuffix);
+}
+
+bool PinyinPrediction::isLegalReduplication(std::string_view prev,
+                                            std::string_view candidate,
+                                            std::string_view prev2) {
+    return prediction_filter::isLegalChineseReduplication(prev, candidate,
+                                                          prev2);
+}
+
+bool PinyinPrediction::isInvalidTarget(std::string_view candidate) {
+    return prediction_filter::isInvalidPredictionTarget(candidate);
+}
+
 bool PinyinPrediction::blendContinuation(ScoredCandidates &candidates, std::string tail,
                                          size_t limit) {
     const size_t pos = std::min<size_t>(3, candidates.size());
-    if (tail.empty() || (limit && pos >= limit)) return false;
+    if (tail.empty() || prediction_filter::isInvalidPredictionTarget(tail) ||
+        (limit && pos >= limit)) return false;
     // The current next-word model must agree with the start of a long
     // suggestion. Never promote a dictionary suffix as a standalone reply.
     if (!candidates.empty() && (std::get<2>(candidates.front()) != PinyinPredictionSource::Model ||
@@ -89,6 +109,12 @@ void PinyinPrediction::blendHabitsScored(ScoredCandidates &candidates,
     const bool strongCalibratedTop = (!candidates.empty() && topScore >= -0.35F);
     size_t position = 0;
     for (const auto &s : exposure.personal) {
+        if (prediction_filter::isInvalidPredictionTarget(s.word) ||
+            prediction_filter::isImmediatePredictionEcho(
+                exposure.context.previous, exposure.context.penultimate,
+                s.word)) {
+            continue;
+        }
         // With Living, soft habits have already had a chance to rank via
         // personal memory. Only a confirmed contextual phrase can override it.
         const bool deferHabit = livingActive &&
@@ -340,7 +366,19 @@ PinyinPrediction::predictWithScore(const State &state,
         }
     };
 
+    auto pruneEchoes = [&](ScoredCandidates &items) {
+        std::erase_if(items, [&](const auto &row) {
+            const auto &w = std::get<0>(row);
+            const bool isDict =
+                (std::get<2>(row) == PinyinPredictionSource::Dictionary);
+            return prediction_filter::isInvalidPredictionTarget(w) ||
+                   prediction_filter::isImmediateEchoForSentence(sentence, w,
+                                                                 isDict);
+        });
+    };
+
     auto rankPredictions = [&](ScoredCandidates &items, float scoreAdjust) {
+        pruneEchoes(items);
         if (!d->personal_ || !d->personal_->candidateLearningEnabled()) return;
         const auto &options = d->personal_->habits().options();
         const bool useHabits = options.enabled && !sentence.empty() &&
@@ -369,7 +407,12 @@ PinyinPrediction::predictWithScore(const State &state,
                     score -= source == PinyinPredictionSource::Model ? 1.5F : suffixPenalty;
                 }
                 for (const auto &p : preds) {
-                    if (p.word.empty() || p.prob < minProb) continue;
+                    if (p.word.empty() || p.prob < minProb ||
+                        prediction_filter::isInvalidPredictionTarget(p.word) ||
+                        prediction_filter::isImmediateEchoForSentence(sentence,
+                                                                      p.word)) {
+                        continue;
+                    }
                     const float score = scoreAdjust + std::log10(p.prob);
                     auto it = std::ranges::find_if(items, [&](const auto &row) {
                         return std::get<0>(row) == p.word;
@@ -383,6 +426,7 @@ PinyinPrediction::predictWithScore(const State &state,
                         std::get<1>(*it) = std::max(std::get<1>(*it), score);
                     }
                 }
+                pruneEchoes(items);
                 std::ranges::sort(items, cmp);
                 if (maxSize && items.size() > maxSize) items.resize(maxSize);
                 return;
@@ -390,12 +434,17 @@ PinyinPrediction::predictWithScore(const State &state,
         }
         if (!useHabits || !model()) {
             applyPersonalRerank(items, scoreAdjust);
+            pruneEchoes(items);
             return;
         }
         auto [hctx, before] = makeHabitCtxAndBefore();
         const auto seqCands =
             d->personal_->habits().recallSequenceCandidates(hctx, before, 8);
         for (const auto &[w, bonus] : seqCands) {
+            if (prediction_filter::isInvalidPredictionTarget(w) ||
+                prediction_filter::isImmediateEchoForSentence(sentence, w)) {
+                continue;
+            }
             // At most eight recalls. Avoid storing views into a growing vector.
             if (std::ranges::any_of(items, [&](const auto &row) {
                     return std::get<0>(row) == w;
@@ -411,6 +460,7 @@ PinyinPrediction::predictWithScore(const State &state,
                                PinyinPredictionSource::Model);
         }
         applyPersonalRerank(items, scoreAdjust);
+        pruneEchoes(items);
     };
 
     const size_t fetchSize =

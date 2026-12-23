@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #include "pinyinliving.h"
+#include "libime/core/predictionfilter_p.h"
 
 #include <algorithm>
 #include <array>
@@ -2954,6 +2955,10 @@ std::string PinyinLivingModel::predictContinuation(
     if (!st) return {};
     auto text = st->tails.predict(*m, d_->manual, st->l1, prior);
     if (!text.empty()) {
+        if (prediction_filter::isInvalidPredictionTarget(text) ||
+            prediction_filter::isImmediateEchoForSentence(prior, text)) {
+            return {};
+        }
         for (const auto &word : d_->blockedWords)
             if (text.find(word) != std::string::npos) return {};
     }
@@ -3193,6 +3198,17 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
     // INT8 dot product over pool -> flatProbs (zero 4096-node unordered_map!)
     const bool hasSession = d_->sameSession(scopeKey, ctx.now) && d_->recentContent.size() >= 2;
     std::unordered_set<std::string_view> recentContentSet;
+    auto matchesRecentContent = [&](std::string_view w) -> bool {
+        if (recentContentSet.contains(w)) {
+            return true;
+        }
+        for (const auto &rw : d_->recentContent) {
+            if (prediction_filter::isSuffixOverlapEcho(rw, w)) {
+                return true;
+            }
+        }
+        return false;
+    };
     std::unordered_map<int, float> assocBoost;
     if (hasSession) {
         recentContentSet.reserve(d_->recentContent.size() * 2);
@@ -3205,7 +3221,9 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
                 for (const auto &e : it->second) {
                     if (e.hits < 2 || e.dst <= 64 || e.dst >= m->unkId) continue;
                     const auto &dw = m->words[e.dst];
-                    if (recentContentSet.contains(dw) || d_->blockedWords.contains(dw)) continue;
+                    if (matchesRecentContent(dw) ||
+                        prediction_filter::isImmediateEchoForSentence(tokens, dw) ||
+                        d_->blockedWords.contains(dw)) continue;
                     const float gain = std::min(0.70F, 0.30F * std::log1p(static_cast<float>(e.hits - 1)));
                     auto &slot = assocBoost[e.dst];
                     slot = std::max(slot, gain);
@@ -3265,7 +3283,9 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
             for (int id : sc.pool) {
                 if (id <= 64 || id >= m->unkId || m->wordCharLens[id] < 2) continue;
                 const auto &w = m->words[id];
-                if (recentContentSet.contains(w) || d_->blockedWords.contains(w)) continue;
+                if (matchesRecentContent(w) ||
+                    prediction_filter::isImmediateEchoForSentence(tokens, w) ||
+                    d_->blockedWords.contains(w)) continue;
                 const float zs =
                     m->effEmb.dotRowI8(id, semQ.data(), semSc) + m->semBias[id];
                 semScores.emplace_back(zs, id);
@@ -3435,8 +3455,8 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
 
     if (hasSession) {
         for (auto &cand : ranked) {
-            if (recentContentSet.contains(cand.word) && cand.prob < 0.22F) {
-                cand.prob *= 0.62F;
+            if (matchesRecentContent(cand.word) && cand.prob < 0.28F) {
+                cand.prob *= 0.55F;
             }
         }
     }
@@ -3460,9 +3480,27 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
                   return a.prob > b.prob;
               });
 
+    const std::string_view lastTok = tokens.back();
     out.reserve(maxResults);
     for (auto &cand : ranked) {
-        if (recent5.contains(cand.word)) {
+        if (prediction_filter::isInvalidPredictionTarget(cand.word) ||
+            prediction_filter::isImmediateEchoForSentence(tokens, cand.word)) {
+            continue;
+        }
+        if (cand.word == lastTok) {
+            // Reached here only when isLegalChineseReduplication returned true:
+            // still require reasonable contextual support so reduplications
+            // surface naturally without over-firing.
+            const float redupFloor =
+                utf8CharCount(cand.word) >= 2 ? 0.16F : 0.14F;
+            if (cand.prob < redupFloor) {
+                continue;
+            }
+        } else if (prediction_filter::isShortWindowContentEcho(tokens, cand.word)) {
+            if (cand.prob < 0.35F) {
+                continue;
+            }
+        } else if (recent5.contains(cand.word)) {
             const float thr = utf8CharCount(cand.word) >= 2 ? kRepeatFloorMulti
                                                             : kRepeatFloorSingle;
             if (cand.prob < thr) {
@@ -3660,6 +3698,17 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::completePrefix(
         }
     }
 
+    auto suppressPrefixEcho = [&](std::string_view w, float pr) -> bool {
+        if (prediction_filter::isInvalidPredictionTarget(w)) {
+            return true;
+        }
+        if (prediction_filter::isImmediateEchoForSentence(tokens, w)) {
+            // Suppress immediate echoes & suffix-overlap echoes on 1-key prefix
+            // unconditionally, and require strong intent on 2..3-key prefixes.
+            return rawPinyin.size() == 1 || pr < 0.55F;
+        }
+        return false;
+    };
     std::vector<Prediction> ranked;
     for (int wid : sc.pool) {
         const float pr = sc.flatProbs[wid] * probScale;
@@ -3671,7 +3720,7 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::completePrefix(
             continue;
         }
         const auto &w = m->words[wid];
-        if (d_->blockedWords.contains(w)) {
+        if (d_->blockedWords.contains(w) || suppressPrefixEcho(w, pr)) {
             continue;
         }
         const bool isPers =
@@ -3680,7 +3729,8 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::completePrefix(
         ranked.push_back({w, m->pinyins[wid], pr, isPers, false});
     }
     for (const auto &[txt, pr] : oovProbs) {
-        if (pr < 0.05F || d_->blockedWords.contains(txt)) {
+        if (pr < 0.05F || d_->blockedWords.contains(txt) ||
+            suppressPrefixEcho(txt, pr)) {
             continue;
         }
         std::string py;

@@ -31,6 +31,7 @@
 #include "constants.h"
 #include "datrie.h"
 #include "lattice.h"
+#include "predictionfilter_p.h"
 #include "utils_p.h"
 #include "zstdfilter.h"
 
@@ -1164,6 +1165,10 @@ void HistoryBigram::fillPredict(std::unordered_set<std::string> &words,
     std::vector<RankedItem> ranked;
     ranked.reserve(scored.size());
     for (auto &[w, agg] : scored) {
+        if (prediction_filter::isInvalidPredictionTarget(w) ||
+            prediction_filter::isImmediateEchoForSentence(sentence, w)) {
+            continue;
+        }
         if (!words.contains(w)) {
             ranked.push_back(
                 {agg.raw >= 2, agg.weighted, agg.raw, std::move(w)});

@@ -2,6 +2,7 @@
 #include "pinyinhabits.h"
 
 #include "pinyinadaptiveorder_p.h"
+#include "libime/core/predictionfilter_p.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1124,6 +1125,23 @@ PinyinHabitMemory::complete(const Context &ctx, std::string_view before,
         return out;
     const Scope scope{ctx.app, ctx.role};
     const auto prefix = anchor(before);
+    const std::string_view prevTok =
+        !ctx.previous.empty() ? std::string_view(ctx.previous)
+                              : std::string_view(prefix);
+    const auto isPredictionEcho = [&](std::string_view w) -> bool {
+        if (!raw.empty()) {
+            return false;
+        }
+        if (prediction_filter::isInvalidPredictionTarget(w)) {
+            return true;
+        }
+        if (prediction_filter::isImmediatePredictionEcho(
+                prevTok, ctx.penultimate, w)) {
+            return true;
+        }
+        return !prefix.empty() &&
+               prediction_filter::isSuffixOverlapEcho(prefix, w);
+    };
     const Scene active = d->scene.active(scope, ctx.now);
     float primaryTrust = 1.f;
     if (auto it = d->metrics.find(scope); it != d->metrics.end())
@@ -1137,6 +1155,8 @@ PinyinHabitMemory::complete(const Context &ctx, std::string_view before,
         if (auto mit = d->metrics.find(targetScope); mit != d->metrics.end())
             trust *= mit->second.trust;
         for (const auto &e : it->second) {
+            if (isPredictionEcho(e.word))
+                continue;
             const auto elapsed = age(ctx.now, e.updated);
             // Require durability (hits >= 2) for next-word prediction (raw.empty())
             // or backoff scopes so a single incidental word pair never hijacks.
@@ -1244,6 +1264,11 @@ PinyinHabitMemory::complete(const Context &ctx, std::string_view before,
     if (raw.empty() && d->options.phrases && d->options.trigrams &&
         usablePair(ctx, before))
         d->predictTrigrams(ctx, primaryTrust, out);
+    if (raw.empty()) {
+        std::erase_if(out, [&](const Suggestion &s) {
+            return isPredictionEcho(s.word);
+        });
+    }
     if (raw.empty() && ctx.role != 1 && d->options.phrases &&
         d->options.trigrams && d->options.variableOrder && !hasBackoff)
         d->adaptive.rerank(ctx, before, primaryTrust, out);
@@ -1430,8 +1455,18 @@ PinyinHabitMemory::recallSequenceCandidates(const Context &ctx,
     const Scope scope{ctx.app, ctx.role};
     std::vector<std::string_view> candViews;
     candViews.reserve(32);
+    const auto prefix = anchor(before);
+    const std::string_view prevTok =
+        !ctx.previous.empty() ? std::string_view(ctx.previous)
+                              : std::string_view(prefix);
     auto addUnique = [&](std::string_view w) {
-        if (w.empty() || w == ctx.previous) return;
+        if (w.empty() || prediction_filter::isInvalidPredictionTarget(w) ||
+            prediction_filter::isImmediatePredictionEcho(prevTok,
+                                                         ctx.penultimate, w) ||
+            (!prefix.empty() &&
+             prediction_filter::isSuffixOverlapEcho(prefix, w))) {
+            return;
+        }
         for (auto existing : candViews) {
             if (existing == w) return;
         }
@@ -1449,7 +1484,6 @@ PinyinHabitMemory::recallSequenceCandidates(const Context &ctx,
             }
         }
     }
-    const auto prefix = anchor(before);
     if (!prefix.empty()) {
         if (auto nit =
                 d->table.find({scope, "N" + std::string(tail(prefix, 1))});

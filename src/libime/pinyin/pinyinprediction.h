@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #ifdef MIO_ENABLE_SMART_LEARNING
+#include <span>
 #include <tuple>
 #endif
 #include <utility>
@@ -65,6 +66,13 @@ public:
     static void blendHabitsScored(ScoredCandidates &candidates,
                                   PinyinHabitMemory::Exposure &exposure,
                                   size_t limit, bool livingActive = false);
+    static bool isEchoCandidate(std::span<const std::string> sentence,
+                                std::string_view candidate,
+                                bool isDictSuffix = false);
+    static bool isLegalReduplication(std::string_view prev,
+                                     std::string_view candidate,
+                                     std::string_view prev2 = {});
+    static bool isInvalidTarget(std::string_view candidate);
 
     /**
      * Predict from model and pinyin dictionary, preserving calibrated log10

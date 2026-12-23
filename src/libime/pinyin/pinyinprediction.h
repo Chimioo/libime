@@ -64,7 +64,7 @@ public:
                                   size_t limit);
     static void blendHabitsScored(ScoredCandidates &candidates,
                                   PinyinHabitMemory::Exposure &exposure,
-                                  size_t limit);
+                                  size_t limit, bool livingActive = false);
 
     /**
      * Predict from model and pinyin dictionary, preserving calibrated log10

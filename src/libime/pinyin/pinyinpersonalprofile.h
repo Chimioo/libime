@@ -316,6 +316,7 @@ public:
     void recordCommitStats(std::string_view appId, std::string_view word,
                            int displayedRank);
     void setAppIsolated(std::string_view appId, bool isolated);
+    bool setPredictionIsolated(std::string_view appId, bool isolated);
     bool setAppPeer(std::string_view appId, bool enabled);
     bool mergeAppProfile(std::string_view sourceAppId,
                          std::string_view targetAppId);

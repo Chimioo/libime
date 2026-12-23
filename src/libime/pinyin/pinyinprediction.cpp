@@ -77,7 +77,7 @@ bool PinyinPrediction::blendContinuation(ScoredCandidates &candidates, std::stri
 
 void PinyinPrediction::blendHabitsScored(ScoredCandidates &candidates,
                                          PinyinHabitMemory::Exposure &exposure,
-                                         size_t limit) {
+                                         size_t limit, bool livingActive) {
     // Preserve caller-captured pre-personalization baseline when already set.
     if (exposure.baseline.empty()) {
         for (size_t i = 0; i < std::min<size_t>(3, candidates.size()); ++i) {
@@ -89,14 +89,19 @@ void PinyinPrediction::blendHabitsScored(ScoredCandidates &candidates,
     const bool strongCalibratedTop = (!candidates.empty() && topScore >= -0.35F);
     size_t position = 0;
     for (const auto &s : exposure.personal) {
+        // With Living, soft habits have already had a chance to rank via
+        // personal memory. Only a confirmed contextual phrase can override it.
+        const bool deferHabit = livingActive &&
+            !(s.promote && s.confirmations >= 3 &&
+              (s.reasons & PinyinHabitMemory::ContextMatch));
         // Don't let a borderline Habit entry unconditionally override a very
         // confident calibrated neural top-1 unless it has strong confirmations.
         const bool allowPromoteTop =
-            s.promote &&
+            s.promote && !deferHabit &&
             (!strongCalibratedTop ||
              (s.score >= 2.65F && s.confirmations >= 3));
         const size_t minSlot =
-            allowPromoteTop ? 0U : (s.confirmations > 1 ? 1U : 2U);
+            deferHabit ? 3U : allowPromoteTop ? 0U : (s.confirmations > 1 ? 1U : 2U);
         const size_t targetPos = std::max(position, minSlot);
         // Scale lift smoothly by Habit score (decay + context + trust + topic)
         // instead of discarding s.score. Damp slightly if `s` already lives in
@@ -113,6 +118,7 @@ void PinyinPrediction::blendHabitsScored(ScoredCandidates &candidates,
             std::clamp(s.score / 2.20F, 0.55F, 1.45F) * topicDamp;
         if (found != candidates.end() &&
             static_cast<size_t>(found - candidates.begin()) <= targetPos) {
+            if (deferHabit) continue;
             size_t curIdx = static_cast<size_t>(found - candidates.begin());
             const float boost =
                 (allowPromoteTop ? 0.45F : 0.18F) * scoreScale;
@@ -241,20 +247,13 @@ PinyinPrediction::predictWithScore(const State &state,
         if (!d->personal_ || !d->personal_->candidateLearningEnabled()) {
             return;
         }
-        // Living can supply the first suggestion even when KenLM has no
-        // continuation for this segmentation (including explicit rewrites).
-        const bool useLiving = d->personal_->habits().options().enabled &&
-                               d->personal_->habits().options().livingModel &&
-                               d->personal_->activeInputRole() != InputRole::SearchQuery &&
-                               d->personal_->living().isReady() && !sentence.empty();
-        if (items.empty() && !useLiving) return;
+        if (items.empty()) return;
         const auto &twin = d->personal_->userTwin();
         const uint64_t cachedNow = d->personal_->twinContext().now;
         bool changed = false;
 
         // Batch 2..6-gram AdaptiveOrder + T-trigram + 5-Scene scoring across
-        // the full recalled prediction pool (up to 96 so tail semantic recalls
-        // appended by appendSemanticRecalls are never truncated out!).
+        // the native fallback pool.
         constexpr size_t kMaxSeqBatch = 96;
         std::array<float, kMaxSeqBatch> seqBonuses{};
         std::array<uint8_t, kMaxSeqBatch> seqOrders{};
@@ -336,103 +335,82 @@ PinyinPrediction::predictWithScore(const State &state,
         if (changed) {
             std::ranges::sort(items, cmp);
         }
-        // Living v2 On-Device Neural + Personal Prediction Fusion
-        if (useLiving) {
-            std::vector<std::string_view> nativeViews;
-            nativeViews.reserve(std::min<size_t>(items.size(), 48));
-            for (size_t i = 0; i < std::min<size_t>(items.size(), 48); ++i) {
-                nativeViews.push_back(std::get<0>(items[i]));
-            }
-            bool endLikely = false;
-            const auto preds = d->personal_->living().predictNext(
-                d->personal_->livingContext(), sentence, nativeViews, 12,
-                &endLikely);
-            if (endLikely) {
-                // Propagate EOS signal: lightly damp generic non-personal
-                // continuations when the clause is already complete.
-                for (auto &row : items) {
-                    std::get<1>(row) -= 0.20F;
-                }
-            }
-            if (!preds.empty() &&
-                !(endLikely && preds.front().prob < 0.06F &&
-                  !preds.front().isPersonal)) {
-                bool livingChanged = false;
-                for (const auto &p : preds) {
-                    if (p.word.empty() || p.prob < 0.008F) {
-                        continue;
-                    }
-                    const float personalBonus =
-                        (p.isPersonal || p.isOov) ? 0.18F : 0.0F;
-                    const float livingScore =
-                        std::clamp(std::log10(std::max(p.prob, 1e-4F)), -4.0F,
-                                   -0.05F) +
-                        personalBonus + scoreAdjust;
-                    auto it = std::ranges::find_if(items, [&](const auto &row) {
-                        return std::get<0>(row) == p.word;
-                    });
-                    if (it != items.end()) {
-                        const float blended =
-                            (p.isPersonal || p.isOov)
-                                ? std::max(std::get<1>(*it), livingScore)
-                                : (0.35F * std::get<1>(*it) +
-                                   0.65F * livingScore);
-                        std::get<1>(*it) = blended;
-                        livingChanged = true;
-                    } else if (p.prob >= 0.025F || p.isOov || p.isPersonal) {
-                        items.emplace_back(p.word, livingScore,
-                                           PinyinPredictionSource::Model);
-                        livingChanged = true;
-                    }
-                }
-                if (livingChanged) {
-                    std::ranges::sort(items, cmp);
-                }
-            }
-        }
         if (maxSize > 0 && items.size() > maxSize) {
             items.resize(maxSize);
         }
     };
 
-    auto appendSemanticRecalls = [&](ScoredCandidates &items,
-                                     const State &lmState, float scoreAdjust) {
-        if (!d->personal_ || !d->personal_->candidateLearningEnabled() ||
-            d->personal_->activeInputRole() == InputRole::SearchQuery ||
-            !model() || sentence.empty()) {
-            return;
-        }
-        std::unordered_set<std::string_view> present;
-        present.reserve(items.size() + 16);
-        for (const auto &it : items) {
-            present.insert(std::get<0>(it));
-        }
-
-        // 1) Durable 2..6-gram / T-trigram sequence recalls from HabitMemory
-        if (d->personal_->habits().options().enabled) {
-            auto [hctx, before] = makeHabitCtxAndBefore();
-            const auto seqCands =
-                d->personal_->habits().recallSequenceCandidates(hctx, before, 8);
-            for (const auto &[w, bonus] : seqCands) {
-                if (present.contains(w)) continue;
-                const auto idx = model()->index(w);
-                WordNode node(w, idx);
-                State dummyOut;
-                float s = model()->LanguageModel::score(lmState, node, dummyOut);
-                if (idx == model()->unknown()) {
-                    s = std::max(s, -4.5F);
+    auto rankPredictions = [&](ScoredCandidates &items, float scoreAdjust) {
+        if (!d->personal_ || !d->personal_->candidateLearningEnabled()) return;
+        const auto &options = d->personal_->habits().options();
+        const bool useHabits = options.enabled && !sentence.empty() &&
+            d->personal_->activeInputRole() != InputRole::SearchQuery;
+        if (useHabits && options.livingModel && d->personal_->living().isReady()) {
+            // Living already scores personal transitions, similarity and style.
+            // Keep native words as recall hints, without paying for a second
+            // personalization pass or mixing joint and conditional log scores.
+            std::vector<std::string_view> hints;
+            hints.reserve(48);
+            for (const auto &[word, score, source] : items) {
+                if (source == PinyinPredictionSource::Model) hints.push_back(word);
+                if (hints.size() == 48) break;
+            }
+            bool endLikely = false;
+            const auto preds = d->personal_->living().predictNext(
+                d->personal_->livingContext(), sentence, hints, 12, &endLikely);
+            constexpr float minProb = 0.008F;
+            if (!preds.empty() && preds.front().prob >= minProb &&
+                (!endLikely || preds.front().prob >= 0.06F || preds.front().isPersonal)) {
+                // Joint dictionary scores compete with P(stem) * P(next).
+                // A single character is more likely to be a partial word.
+                const float suffixPenalty =
+                    fcitx::utf8::length(sentence.back()) == 1 ? 0.30F : 0.65F;
+                for (auto &[word, score, source] : items) {
+                    score -= source == PinyinPredictionSource::Model ? 1.5F : suffixPenalty;
                 }
-                items.emplace_back(w, s + scoreAdjust,
-                                   PinyinPredictionSource::Model);
-                present.insert(std::get<0>(items.back()));
+                for (const auto &p : preds) {
+                    if (p.word.empty() || p.prob < minProb) continue;
+                    const float score = scoreAdjust + std::log10(p.prob);
+                    auto it = std::ranges::find_if(items, [&](const auto &row) {
+                        return std::get<0>(row) == p.word;
+                    });
+                    if (it == items.end()) {
+                        items.emplace_back(p.word, score, PinyinPredictionSource::Model);
+                    } else if (std::get<2>(*it) == PinyinPredictionSource::Model) {
+                        std::get<1>(*it) = score;
+                    } else {
+                        // Preserve suffix selection/undo semantics on overlap.
+                        std::get<1>(*it) = std::max(std::get<1>(*it), score);
+                    }
+                }
+                std::ranges::sort(items, cmp);
+                if (maxSize && items.size() > maxSize) items.resize(maxSize);
+                return;
             }
         }
-
-        // Stage 2 (unconditional 128-dim topic-noun injection) was removed:
-        // topic similarity alone cannot prove sequential continuation at zero
-        // pinyin and previously caused unrelated recent nouns to hijack top-3.
-        // 128-dim semantic vectors still participate via rerank tie-breaking
-        // and during active pinyin decoding.
+        if (!useHabits || !model()) {
+            applyPersonalRerank(items, scoreAdjust);
+            return;
+        }
+        auto [hctx, before] = makeHabitCtxAndBefore();
+        const auto seqCands =
+            d->personal_->habits().recallSequenceCandidates(hctx, before, 8);
+        for (const auto &[w, bonus] : seqCands) {
+            // At most eight recalls. Avoid storing views into a growing vector.
+            if (std::ranges::any_of(items, [&](const auto &row) {
+                    return std::get<0>(row) == w;
+                })) continue;
+            const auto idx = model()->index(w);
+            WordNode node(w, idx);
+            State dummyOut;
+            float s = model()->LanguageModel::score(state, node, dummyOut);
+            if (idx == model()->unknown()) {
+                s = std::max(s, -4.5F);
+            }
+            items.emplace_back(w, s + scoreAdjust,
+                               PinyinPredictionSource::Model);
+        }
+        applyPersonalRerank(items, scoreAdjust);
     };
 
     const size_t fetchSize =
@@ -446,8 +424,7 @@ PinyinPrediction::predictWithScore(const State &state,
         for (auto &[w, s] : result) {
             scored.emplace_back(std::move(w), s, PinyinPredictionSource::Model);
         }
-        appendSemanticRecalls(scored, state, 0.0F);
-        applyPersonalRerank(scored, 0.0F);
+        rankPredictions(scored, 0.0F);
         return scored;
     }
 
@@ -590,8 +567,7 @@ PinyinPrediction::predictWithScore(const State &state,
 
     std::ranges::sort_heap(intermedidateResult, cmp);
 #ifdef MIO_ENABLE_SMART_LEARNING
-    appendSemanticRecalls(intermedidateResult, state, adjust);
-    applyPersonalRerank(intermedidateResult, adjust);
+    rankPredictions(intermedidateResult, adjust);
     return intermedidateResult;
 #else
     std::ranges::transform(

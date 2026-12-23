@@ -123,5 +123,27 @@ int main() {
         FCITX_ASSERT(std::get<1>(twinScored[i - 1]) >=
                      std::get<1>(twinScored[i]) - 1e-4F);
     }
+
+    // Living already incorporated weak personal evidence. A second pass
+    // must not promote it again, even when the word is in the top three.
+    using Source = PinyinPredictionSource;
+    const PinyinPrediction::ScoredCandidates initial{
+        {"甲", -1.0F, Source::Model}, {"乙", -1.1F, Source::Dictionary},
+        {"丙", -1.2F, Source::Model}, {"丁", -1.3F, Source::Model}};
+    auto ranked = initial;
+    PinyinHabitMemory::Exposure weak;
+    s1.confirmations = 2;
+    s1.reasons = PinyinHabitMemory::ContextMatch;
+    s2.word = "乙";
+    weak.personal = {s1, s2};
+    PinyinPrediction::blendHabitsScored(ranked, weak, 4, true);
+    FCITX_ASSERT(ranked.size() == 4 && std::get<0>(ranked[3]) == s1.word);
+    FCITX_ASSERT(std::equal(initial.begin(), initial.begin() + 3, ranked.begin()));
+    FCITX_ASSERT(weak.baseline.size() == 3 && weak.baseline[1] == "乙");
+    ranked = initial;
+    weak.personal.front().confirmations = 3;
+    PinyinPrediction::blendHabitsScored(ranked, weak, 3, true);
+    FCITX_ASSERT(ranked.size() == 3 && std::get<0>(ranked.front()) == s1.word);
+    FCITX_ASSERT(std::get<2>(ranked[2]) == Source::Dictionary);
     return 0;
 }

@@ -671,6 +671,9 @@ public:
         uint64_t lastTick = 0;
         uint64_t lastEpochSec = 0;
         bool isolated = true;
+        // The historical "isolated" flag was on even without a user choice.
+        // Keep local history intact, but pool new Living observations by role.
+        bool predictionIsolated = false;
         std::string mergedTarget;
         float searchRoleEma = 0.0F;
         float sendRoleEma = 0.0F;
@@ -882,6 +885,7 @@ public:
             for (auto it = appProfiles_.begin(); it != appProfiles_.end();
                  ++it) {
                 if (it->first == activeApp_ || it->first == resolvedActive ||
+                    it->second.predictionIsolated ||
                     !it->second.mergedTarget.empty()) {
                     continue;
                 }
@@ -3127,9 +3131,14 @@ const PinyinLivingModel &PinyinPersonalProfile::living() const {
 }
 
 PinyinLivingModel::Context PinyinPersonalProfile::livingContext() const {
-    const auto hctx = habitContext();
+    auto hctx = habitContext();
     const int peer = d_ptr->livingPeer_;
-    return {peer ? activeApp() : hctx.app, hctx.role, hctx.now, peer};
+    if (peer) return {activeApp(), hctx.role, hctx.now, peer};
+    const auto it = d_ptr->appProfiles_.find(hctx.app);
+    if (it == d_ptr->appProfiles_.end() || !it->second.predictionIsolated) {
+        hctx.app = "*";
+    }
+    return {std::move(hctx.app), hctx.role, hctx.now, 0};
 }
 
 void PinyinPersonalProfile::setLivingPeer(int peer) {
@@ -3547,14 +3556,29 @@ void PinyinPersonalProfile::setAppIsolated(std::string_view appId,
     // Switching scopes must leave private data intact. Only an explicit
     // merge may move preferences to another scope.
     prof.isolated = isolated;
+    // An explicit request for full isolation also covers prediction.
+    prof.predictionIsolated = isolated;
     if (!isolated) habits().setPeer(norm, false);
     d_ptr->refreshPrefScope();
     habits().breakSequence();
-    d_ptr->living_.breakSequence();
+    d_ptr->living_.endSession();
     prof.lastTick = d_ptr->tick_;
     prof.lastEpochSec = nowEpochSec();
     d_ptr->pruneAppProfilesIfOverLimit();
     d_ptr->scoringRevision_++;
+}
+
+bool PinyinPersonalProfile::setPredictionIsolated(std::string_view appId,
+                                                  bool isolated) {
+    const auto app = normalizeAppId(appId);
+    auto it = d_ptr->appProfiles_.find(app);
+    if (it == d_ptr->appProfiles_.end() || !it->second.isolated ||
+        !it->second.mergedTarget.empty()) return false;
+    if (it->second.predictionIsolated == isolated) return true;
+    it->second.predictionIsolated = isolated;
+    if (resolvedActiveApp() == app) d_ptr->living_.endSession();
+    ++d_ptr->scoringRevision_;
+    return true;
 }
 
 bool PinyinPersonalProfile::setAppPeer(std::string_view appId, bool enabled) {
@@ -4195,6 +4219,7 @@ std::string PinyinPersonalProfile::exportDashboardJson() const {
         os << "{\"appId\":\"" << escapeJson(id) << "\""
            << ",\"commits\":" << prof.commits
            << ",\"isolated\":" << (prof.isolated ? "true" : "false")
+           << ",\"predictionIsolated\":" << (prof.predictionIsolated ? "true" : "false")
            << ",\"peer\":" << (habits().isPeer(id) ? "true" : "false")
            << ",\"closestPeer\":\"" << escapeJson(habits().closestPeer(id, now))
            << "\""
@@ -4685,6 +4710,9 @@ void PinyinPersonalProfile::load(std::istream &in) {
                     prof.avgCommitCharsEma =
                         std::clamp(std::stof(charsEmaStr), 1.0F, 24.0F);
                 }
+                std::string predictionFlag;
+                prof.predictionIsolated = prof.isolated &&
+                    std::getline(iss, predictionFlag, '\t') && predictionFlag == "1";
             } catch (...) {
                 continue;
             }
@@ -4846,7 +4874,8 @@ void PinyinPersonalProfile::save(std::ostream &out) const {
             << "\t0.75\t0\t" << (prof.isolated ? 1 : 0) << '\t'
             << escapeField(prof.mergedTarget) << '\t' << prof.lastTick << '\t'
             << prof.lastEpochSec << '\t' << prof.searchRoleEma << '\t'
-            << prof.sendRoleEma << "\t0\t" << prof.avgCommitCharsEma << '\n';
+            << prof.sendRoleEma << "\t0\t" << prof.avgCommitCharsEma << '\t'
+            << (prof.predictionIsolated ? 1 : 0) << '\n';
     }
     for (const auto &[key, entry] : d_ptr->stagingPhrases_) {
         auto tab = key.find('\t');

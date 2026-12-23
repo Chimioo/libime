@@ -3159,6 +3159,8 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
     }
     std::unordered_map<int, float> l2Vocab;
     std::unordered_map<std::string, float> l2Oov;
+    // Reuse the same suffix lookups for recall and probability smoothing.
+    std::array<const L1Bucket *, kL1MinHits.size()> suffixes{};
     float l2Gate = 0.0F;
     if (st) {
         for (const auto &[wid, _] : st->l3a.bUser) {
@@ -3180,6 +3182,7 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
                 static_cast<size_t>(ord));
             auto it = st->l1.orders[ord - 1].find(key);
             if (it != st->l1.orders[ord - 1].end()) {
+                suffixes[ord - 1] = &it->second;
                 for (const auto &[w, _] : it->second.counts) {
                     addId(m->lookupWord(w));
                 }
@@ -3216,8 +3219,10 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
     float peak = -1e30F;
     for (size_t i = 0; i < sc.pool.size(); ++i) {
         const int id = sc.pool[i];
-        float z = m->effEmb.dotRowI8(id, sc.qq.data(), qSc) +
-                  m->outBias[id] + effWordBias(id);
+        // wordBias already applies warmup and confirmation shrinkage.
+        // Limit the extra zero-key preference to one natural-log unit.
+        const float bias = std::clamp(4.0F * effWordBias(id), -1.0F, 1.0F);
+        float z = m->effEmb.dotRowI8(id, sc.qq.data(), qSc) + m->outBias[id] + bias;
         if (!assocBoost.empty()) {
             if (auto it = assocBoost.find(id); it != assocBoost.end()) z += it->second;
         }
@@ -3293,20 +3298,10 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
     std::unordered_map<std::string, float> oovProbs;
     std::unordered_set<std::string> personalTag;
     if (st) {
-        const size_t nTok = tokens.size();
-        for (int ord = 1; ord <= 3; ++ord) {
-            if (nTok < static_cast<size_t>(ord)) {
-                break;
-            }
-            const auto key = L1State::joinKey(
-                tokens, nTok - static_cast<size_t>(ord),
-                static_cast<size_t>(ord));
-            auto it = st->l1.orders[ord - 1].find(key);
-            if (it == st->l1.orders[ord - 1].end() || it->second.total == 0) {
-                continue;
-            }
-            const auto &b = it->second;
-            const int mh = kL1MinHits[ord - 1];
+        for (size_t i = 0; i < suffixes.size(); ++i) {
+            if (!suffixes[i] || !suffixes[i]->total) continue;
+            const auto &b = *suffixes[i];
+            const int mh = kL1MinHits[i];
             // Sum ONLY eligible followers so filtered-out 1-hit entries never
             // silently leak probability mass!
             int eligibleTotal = 0;
@@ -3330,9 +3325,10 @@ std::vector<PinyinLivingModel::Prediction> PinyinLivingModel::predictNext(
             if (eligibleTotal == 0) {
                 continue;
             }
-            const float alpha =
-                kL1Alphas[ord - 1] +
-                kL1Betas[ord - 1] * static_cast<float>(eligibleDistinct);
+            // A typed transition can be present at all three suffix orders
+            // and in L2. Discount correlated counts for zero-key only.
+            const float alpha = 3.0F * (kL1Alphas[i] +
+                kL1Betas[i] * static_cast<float>(eligibleDistinct));
             const float denom = static_cast<float>(eligibleTotal) + alpha;
             const float scale = alpha / denom;
             probScale *= scale;

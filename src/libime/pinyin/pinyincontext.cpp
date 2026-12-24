@@ -1183,9 +1183,13 @@ void PinyinContext::setSensitiveField(bool sensitive) {
     if (d->sensitiveField_ != sensitive) {
         d->sensitiveField_ = sensitive;
         if (sensitive) d->ime_->personalProfile().living().endSession();
+        d->clearCandidates();
         d->lattice_.clear();
         d->matchState_.clear();
         d->segs_ = SegmentGraph();
+        if (!empty()) {
+            update();
+        }
     }
 }
 
